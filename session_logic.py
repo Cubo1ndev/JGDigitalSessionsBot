@@ -41,5 +41,9 @@ def can_manage_session(is_administrator: bool, is_original_host: bool) -> bool:
     return is_administrator or is_original_host
 
 
+def is_session_host(user_id: int, host_id: int) -> bool:
+    return user_id == host_id
+
+
 def is_image_attachment(content_type: str | None) -> bool:
     return bool(content_type) and content_type.startswith("image/")

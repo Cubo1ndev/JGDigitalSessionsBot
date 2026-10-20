@@ -82,6 +82,11 @@ def test_can_manage_session_denied_for_neither():
     assert session_logic.can_manage_session(is_administrator=False, is_original_host=False) is False
 
 
+def test_is_session_host_only_matches_the_original_host():
+    assert session_logic.is_session_host(user_id=7, host_id=7) is True
+    assert session_logic.is_session_host(user_id=8, host_id=7) is False
+
+
 def test_is_image_attachment_true_for_image_content_type():
     assert session_logic.is_image_attachment("image/png") is True
 

@@ -18,6 +18,7 @@ from session_logic import (
     can_manage_session,
     has_host_permission,
     is_image_attachment,
+    is_session_host,
 )
 
 GREEN = discord.Color.green()
@@ -219,6 +220,21 @@ async def sync_session_thread_member(
         )
 
 
+async def get_host_settings_session(
+    interaction: discord.Interaction, session_id: int
+) -> dict | None:
+    session = await database.get_session(session_id)
+    if session is None:
+        await interaction.response.send_message("Session not found.", ephemeral=True)
+        return None
+    if not is_session_host(interaction.user.id, int(session["host_id"])):
+        await interaction.response.send_message(
+            "Only the session host can access these settings.", ephemeral=True
+        )
+        return None
+    return session
+
+
 def build_session_dm_view(title: str, sections: list[str]) -> discord.ui.LayoutView:
     children: list[discord.ui.Item] = [discord.ui.TextDisplay(f"# {title}")]
     for section in sections:
@@ -243,7 +259,7 @@ def build_start_dm_content(session: dict) -> tuple[str, list[str]]:
             f"3. Search for server: **\"{session['server_name']}\"**\n"
         )
     else:
-        instructions += f"3. Search for company: **\"{session['company_name']}\"**\n"
+        instructions += f"3. Search for server: **\"{session['company_name']}\"**\n"
     instructions += "\nHave fun!"
     return "Session Starting", [instructions]
 
@@ -272,17 +288,8 @@ class EditServerModal(discord.ui.Modal, title="Change Server Name"):
     )
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        session = await database.get_session(self.session_id)
+        session = await get_host_settings_session(interaction, self.session_id)
         if session is None:
-            await interaction.response.send_message("Session not found.", ephemeral=True)
-            return
-        if not can_manage_session(
-            interaction.user.guild_permissions.administrator,
-            interaction.user.id == int(session["host_id"]),
-        ):
-            await interaction.response.send_message(
-                "Only the host or an administrator can edit this session.", ephemeral=True
-            )
             return
 
         new_server = self.server_name.value.strip()
@@ -315,17 +322,8 @@ class EditLimitModal(discord.ui.Modal, title="Change Player Limit"):
     )
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        session = await database.get_session(self.session_id)
+        session = await get_host_settings_session(interaction, self.session_id)
         if session is None:
-            await interaction.response.send_message("Session not found.", ephemeral=True)
-            return
-        if not can_manage_session(
-            interaction.user.guild_permissions.administrator,
-            interaction.user.id == int(session["host_id"]),
-        ):
-            await interaction.response.send_message(
-                "Only the host or an administrator can edit this session.", ephemeral=True
-            )
             return
 
         try:
@@ -358,6 +356,7 @@ class HostSettingsControlView(discord.ui.LayoutView):
         self.bot = bot
         self.summary = discord.ui.TextDisplay(
             f"# Host Settings\n"
+            f"**Session ID:** #{session_id}\n"
             f"**{session['company_name']}**\n"
             f"Server: {session.get('server_name') or 'Not specified'}\n"
             f"Current player limit: {session['max_players']}"
@@ -409,25 +408,20 @@ class HostSettingsControlView(discord.ui.LayoutView):
         )
 
     async def _change_server(self, interaction: discord.Interaction) -> None:
+        if await get_host_settings_session(interaction, self.session_id) is None:
+            return
         modal = EditServerModal(self.session_id, self.bot)
         await interaction.response.send_modal(modal)
 
     async def _change_limit(self, interaction: discord.Interaction) -> None:
+        if await get_host_settings_session(interaction, self.session_id) is None:
+            return
         modal = EditLimitModal(self.session_id, self.bot)
         await interaction.response.send_modal(modal)
 
     async def _limit_selected(self, interaction: discord.Interaction) -> None:
-        session = await database.get_session(self.session_id)
+        session = await get_host_settings_session(interaction, self.session_id)
         if session is None:
-            await interaction.response.send_message("Session not found.", ephemeral=True)
-            return
-        if not can_manage_session(
-            interaction.user.guild_permissions.administrator,
-            interaction.user.id == int(session["host_id"]),
-        ):
-            await interaction.response.send_message(
-                "Only the host or an administrator can edit this session.", ephemeral=True
-            )
             return
         try:
             value = validate_max_players(
@@ -443,7 +437,8 @@ class HostSettingsControlView(discord.ui.LayoutView):
         if cog:
             await cog._update_message(updated_session, updated_session["status"], SessionView(self.session_id))
         self.summary.content = (
-            f"# Host Settings\n**{updated_session['company_name']}**\n"
+            f"# Host Settings\n**Session ID:** #{self.session_id}\n"
+            f"**{updated_session['company_name']}**\n"
             f"Server: {updated_session.get('server_name') or 'Not specified'}\n"
             f"Current player limit: {value}"
         )
@@ -454,8 +449,10 @@ class HostSettingsControlView(discord.ui.LayoutView):
         )
 
     async def _cancel_session(self, interaction: discord.Interaction) -> None:
-        session = await database.get_session(self.session_id)
-        if session is None or session["status"] != "pending":
+        session = await get_host_settings_session(interaction, self.session_id)
+        if session is None:
+            return
+        if session["status"] != "pending":
             await interaction.response.send_message("That session is no longer pending.", ephemeral=True)
             return
 
@@ -570,17 +567,8 @@ class SessionView(discord.ui.LayoutView):
         )
 
     async def _settings_button(self, interaction: discord.Interaction) -> None:
-        session = await database.get_session(self.session_id)
+        session = await get_host_settings_session(interaction, self.session_id)
         if session is None:
-            await interaction.response.send_message("Session not found.", ephemeral=True)
-            return
-        is_admin = interaction.user.guild_permissions.administrator
-        is_host = interaction.user.id == int(session["host_id"])
-        if not can_manage_session(is_admin, is_host):
-            await interaction.response.send_message(
-                "Only the host or an administrator can access host settings for this session.",
-                ephemeral=True,
-            )
             return
 
         view = HostSettingsControlView(self.session_id, interaction.client, session)
@@ -714,10 +702,12 @@ class Session(commands.GroupCog, name="session"):
         if channel is None:
             return
         try:
-            message = await channel.fetch_message(int(session["message_id"]))
-            thread = await message.create_thread(
+            await channel.fetch_message(int(session["message_id"]))
+            thread = await channel.create_thread(
                 name=f"{session['company_name']} Session #{session['id']}"[:100],
                 auto_archive_duration=1440,
+                type=discord.ChannelType.private_thread,
+                invitable=False,
             )
             await database.set_session_thread(session["id"], thread.id)
 

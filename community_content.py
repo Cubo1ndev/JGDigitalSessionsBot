@@ -121,7 +121,7 @@ FAQ = [
     (
         "How do I get into the game when a session starts?",
         "You'll get a DM with the steps: open the game, click **Servers** in the main "
-        "menu, then search for the server or company name given in the message.",
+        "menu, then search for the server name given in the message.",
     ),
     (
         "Can I leave a session?",
