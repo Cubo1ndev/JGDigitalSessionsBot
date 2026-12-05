@@ -47,3 +47,59 @@ def is_session_host(user_id: int, host_id: int) -> bool:
 
 def is_image_attachment(content_type: str | None) -> bool:
     return bool(content_type) and content_type.startswith("image/")
+
+
+MAX_TEAMS = 10
+MAX_TEAM_NAME_LENGTH = 40
+MAX_TEAM_SLOTS = 500
+
+
+def parse_session_datetime(date_text: str, time_text: str) -> datetime:
+    """Parses 'YYYY-MM-DD' and 'HH:MM' (24-hour, UTC). Raises ValueError with a friendly message."""
+    try:
+        year, month, day = (int(part) for part in date_text.strip().split("-"))
+        hour, minute = (int(part) for part in time_text.strip().split(":"))
+    except ValueError:
+        raise ValueError("Use the date format YYYY-MM-DD and the time format HH:MM (24-hour, UTC).")
+    return build_session_datetime(year, month, day, hour, minute)
+
+
+def parse_teams(text: str) -> list[tuple[str, int]]:
+    """Parses teams such as 'Bus Driver: 20, Police: 5' or '20 Bus Drivers' (comma or line separated).
+
+    Returns a list of (name, slots). An empty text returns an empty list.
+    Raises ValueError with a friendly message if anything is invalid.
+    """
+    entries = [part.strip() for part in text.replace("\n", ",").split(",") if part.strip()]
+    teams: list[tuple[str, int]] = []
+    seen: set[str] = set()
+    for entry in entries:
+        if ":" in entry:
+            name, _, slots_text = entry.rpartition(":")
+        else:
+            first, _, rest = entry.partition(" ")
+            last_rest, _, last = entry.rpartition(" ")
+            if first.isdigit():
+                slots_text, name = first, rest
+            elif last.isdigit():
+                name, slots_text = last_rest, last
+            else:
+                raise ValueError(f"Couldn't read **{entry}**. Write teams like `Bus Driver: 20`.")
+        name = name.strip()
+        try:
+            slots = int(slots_text.strip())
+        except ValueError:
+            raise ValueError(f"Couldn't read the number of slots in **{entry}**.")
+        if not name:
+            raise ValueError(f"**{entry}** is missing a team name.")
+        if len(name) > MAX_TEAM_NAME_LENGTH:
+            raise ValueError(f"Team names can be at most {MAX_TEAM_NAME_LENGTH} characters.")
+        if not 1 <= slots <= MAX_TEAM_SLOTS:
+            raise ValueError(f"**{name}** needs between 1 and {MAX_TEAM_SLOTS} slots.")
+        if name.lower() in seen:
+            raise ValueError(f"**{name}** is listed more than once.")
+        seen.add(name.lower())
+        teams.append((name, slots))
+    if len(teams) > MAX_TEAMS:
+        raise ValueError(f"A session can have at most {MAX_TEAMS} teams.")
+    return teams

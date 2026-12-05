@@ -54,7 +54,18 @@ async def init_db() -> None:
                 session_id INTEGER NOT NULL,
                 user_id    TEXT    NOT NULL,
                 joined_at  TEXT    NOT NULL,
+                team_position INTEGER,
                 PRIMARY KEY (session_id, user_id)
+            )
+        """)
+        await _add_missing_columns(db, "session_players", {"team_position": "INTEGER"})
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS session_teams (
+                session_id INTEGER NOT NULL,
+                position   INTEGER NOT NULL,
+                name       TEXT    NOT NULL,
+                slots      INTEGER NOT NULL,
+                PRIMARY KEY (session_id, position)
             )
         """)
         await db.execute("""
@@ -394,10 +405,90 @@ async def remove_player(session_id: int, user_id: int) -> bool:
 async def get_players(session_id: int) -> list[int]:
     async with aiosqlite.connect(_db_path) as db:
         async with db.execute(
-            "SELECT user_id FROM session_players WHERE session_id = ?", (session_id,)
+            "SELECT user_id FROM session_players WHERE session_id = ? ORDER BY joined_at",
+            (session_id,),
         ) as cur:
             rows = await cur.fetchall()
     return [int(r[0]) for r in rows]
+
+
+async def get_player_teams(session_id: int) -> dict[int, int | None]:
+    """Maps each joined user id to their team position (None when the player has no team)."""
+    async with aiosqlite.connect(_db_path) as db:
+        async with db.execute(
+            "SELECT user_id, team_position FROM session_players WHERE session_id = ? ORDER BY joined_at",
+            (session_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+    return {int(r[0]): r[1] for r in rows}
+
+
+# --- Session teams ---
+
+async def set_session_teams(session_id: int, teams: list[tuple[str, int]]) -> None:
+    async with aiosqlite.connect(_db_path) as db:
+        await db.execute("DELETE FROM session_teams WHERE session_id = ?", (session_id,))
+        await db.executemany(
+            "INSERT INTO session_teams (session_id, position, name, slots) VALUES (?, ?, ?, ?)",
+            [(session_id, position, name, slots) for position, (name, slots) in enumerate(teams)],
+        )
+        await db.commit()
+
+
+async def get_session_teams(session_id: int) -> list[dict]:
+    async with aiosqlite.connect(_db_path) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT position, name, slots FROM session_teams WHERE session_id = ? ORDER BY position",
+            (session_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+    return [dict(r) for r in rows]
+
+
+async def join_team(session_id: int, user_id: int, position: int) -> str:
+    """Puts the user on a team, checking the slot count in the same transaction.
+
+    Returns 'joined', 'switched', 'same', 'full' or 'missing' (no such team).
+    """
+    async with aiosqlite.connect(_db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        async with db.execute(
+            "SELECT slots FROM session_teams WHERE session_id = ? AND position = ?",
+            (session_id, position),
+        ) as cur:
+            team = await cur.fetchone()
+        if team is None:
+            await db.rollback()
+            return "missing"
+        async with db.execute(
+            "SELECT team_position FROM session_players WHERE session_id = ? AND user_id = ?",
+            (session_id, str(user_id)),
+        ) as cur:
+            existing = await cur.fetchone()
+        if existing is not None and existing[0] == position:
+            await db.rollback()
+            return "same"
+        async with db.execute(
+            "SELECT COUNT(*) FROM session_players WHERE session_id = ? AND team_position = ?",
+            (session_id, position),
+        ) as cur:
+            taken = (await cur.fetchone())[0]
+        if taken >= team[0]:
+            await db.rollback()
+            return "full"
+        if existing is None:
+            await db.execute(
+                "INSERT INTO session_players (session_id, user_id, joined_at, team_position) VALUES (?, ?, ?, ?)",
+                (session_id, str(user_id), _now(), position),
+            )
+        else:
+            await db.execute(
+                "UPDATE session_players SET team_position = ? WHERE session_id = ? AND user_id = ?",
+                (position, session_id, str(user_id)),
+            )
+        await db.commit()
+    return "joined" if existing is None else "switched"
 
 
 async def count_players(session_id: int) -> int:

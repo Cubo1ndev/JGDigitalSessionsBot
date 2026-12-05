@@ -1,18 +1,15 @@
 import logging
-from io import BytesIO
-from pathlib import Path
 
 import discord
-from PIL import Image, ImageDraw, ImageFont, ImageOps
 from discord import app_commands
-from discord.app_commands import Range
 from discord.ext import commands, tasks
 from datetime import datetime, timedelta, timezone
 
 import database
 from checks import require_host_role
 from session_logic import (
-    build_session_datetime,
+    parse_session_datetime,
+    parse_teams,
     validate_max_players,
     has_room,
     can_manage_session,
@@ -30,8 +27,6 @@ NO_MENTIONS = discord.AllowedMentions(
     everyone=False, users=False, roles=False, replied_user=False
 )
 logger = logging.getLogger(__name__)
-BANNER_ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
-BANNER_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 
 STATUS_LABELS = {
     "fired": "Started — check your DMs!",
@@ -45,17 +40,60 @@ def add_brand_footer(content: str, context: str | None = None) -> str:
     return f"{content}\n\n{footer_text}"
 
 
+def format_mentions(user_ids: list[int], budget: int = 950) -> str:
+    """Comma-separated mentions, cut off with '...and N more' past `budget` characters."""
+    shown: list[str] = []
+    length = 0
+    for index, user_id in enumerate(user_ids):
+        mention = f"<@{user_id}>"
+        if length + len(mention) + 15 > budget:
+            shown.append(f"...and {len(user_ids) - index} more")
+            break
+        shown.append(mention)
+        length += len(mention) + 2
+    return ", ".join(shown)
+
+
+def build_player_list(
+    player_ids: list[int],
+    teams: list[dict] | None = None,
+    player_teams: dict[int, int | None] | None = None,
+) -> str:
+    """The roster text: one comma-separated line, or a line per team when the session has teams."""
+    if not teams:
+        return format_mentions(player_ids) if player_ids else "*No players joined yet*"
+
+    player_teams = player_teams or {}
+    groups: dict[int | None, list[int]] = {}
+    for user_id in player_ids:
+        groups.setdefault(player_teams.get(user_id), []).append(user_id)
+    budget = max(200, 1800 // len(teams))
+    lines = []
+    for team in teams:
+        members = groups.pop(team["position"], [])
+        lines.append(f"**{team['name']}** ({len(members)}/{team['slots']})")
+        lines.append(format_mentions(members, budget) if members else "-# Open")
+    leftover = [user_id for members in groups.values() for user_id in members]
+    if leftover:
+        lines.append(f"**No team** ({len(leftover)})")
+        lines.append(format_mentions(leftover, budget))
+    return "\n".join(lines)
+
+
 def build_session_sections(
-    session: dict, player_ids: list[int] | None = None
+    session: dict,
+    player_ids: list[int] | None = None,
+    teams: list[dict] | None = None,
+    player_teams: dict[int, int | None] | None = None,
 ) -> tuple[str, str, str, str]:
     if player_ids is None:
         player_ids = []
     start_dt = datetime.fromisoformat(session["start_time_utc"])
     status = session["status"]
-    player_count = len(player_ids)
-    max_players = session["max_players"]
 
     header = f"# {session['company_name']}"
+    if session.get("host_name"):
+        header += f"\n-# Hosted by {session['host_name']}"
     description = session.get("description") or "No description provided."
 
     if status == "pending":
@@ -64,132 +102,30 @@ def build_session_sections(
     else:
         schedule = f"Status\n{STATUS_LABELS[status]}"
 
-    if player_ids:
-        mentions = [f"<@{uid}>" for uid in player_ids]
-        player_text = "\n".join(mentions)
-        if len(player_text) > 1000:
-            truncated = []
-            current_len = 0
-            for mention in mentions:
-                if current_len + len(mention) + 15 > 950:
-                    remaining = len(mentions) - len(truncated)
-                    truncated.append(f"...and {remaining} more")
-                    break
-                truncated.append(mention)
-                current_len += len(mention) + 1
-            player_text = "\n".join(truncated)
-    else:
-        player_text = "*No players joined yet*"
-
-    players = f"Players ({player_count}/{max_players})\n{player_text}"
+    players = (
+        f"Players ({len(player_ids)}/{session['max_players']})\n"
+        f"{build_player_list(player_ids, teams, player_teams)}"
+    )
 
     if session.get("logo_url"):
         description += f"\n\nLogo: {session['logo_url']}"
     return header, description, schedule, players
 
 
-def build_session_content(session: dict, player_ids: list[int] | None = None) -> str:
-    return "\n\n".join(build_session_sections(session, player_ids))
+def build_session_content(
+    session: dict,
+    player_ids: list[int] | None = None,
+    teams: list[dict] | None = None,
+    player_teams: dict[int, int | None] | None = None,
+) -> str:
+    return "\n\n".join(build_session_sections(session, player_ids, teams, player_teams))
 
 
-def _banner_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    font_names = [
-        "arialbd.ttf" if bold else "arial.ttf",
-        "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf",
-    ]
-    font_paths = [
-        Path("C:/Windows/Fonts") / name for name in font_names
-    ] + [Path("/usr/share/fonts/truetype/dejavu") / name for name in font_names]
-    for path in font_paths:
-        if path.exists():
-            return ImageFont.truetype(str(path), size)
-    try:
-        return ImageFont.load_default(size=size)
-    except TypeError:
-        return ImageFont.load_default()
-
-
-def _fit_banner_font(
-    text: str,
-    max_size: int,
-    max_width: int,
-    bold: bool = False,
-) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    size = max_size
-    while size > 24:
-        font = _banner_font(size, bold)
-        if ImageDraw.Draw(Image.new("RGB", (1, 1))).textbbox((0, 0), text, font=font)[2] <= max_width:
-            return font
-        size -= 2
-    return _banner_font(24, bold)
-
-
-def get_banner_paths() -> list[Path]:
-    if not BANNER_ASSETS_DIR.exists():
-        return []
-    return sorted(
-        path for path in BANNER_ASSETS_DIR.iterdir()
-        if path.is_file() and path.suffix.lower() in BANNER_EXTENSIONS
-    )
-
-
-def build_session_banner(session: dict) -> discord.File:
-    width, height = 1200, 220
-    backdrop_paths = get_banner_paths()
-    backdrop_path = backdrop_paths[(session.get("banner_index") or 0) % len(backdrop_paths)] if backdrop_paths else None
-    if backdrop_path is not None:
-        image = ImageOps.fit(
-            Image.open(backdrop_path).convert("RGB"),
-            (width, height),
-            method=Image.Resampling.LANCZOS,
-            centering=(0.5, 0.46),
-        ).convert("RGBA")
-        image = Image.alpha_composite(
-            image,
-            Image.new("RGBA", (width, height), (7, 11, 20, 132)),
-        )
-    else:
-        image = Image.new("RGBA", (width, height), (17, 20, 28, 255))
-    draw = ImageDraw.Draw(image)
-
-    if backdrop_path is None:
-        for x in range(width):
-            blend = x / width
-            color = (
-                int(17 + 24 * blend),
-                int(20 + 4 * blend),
-                int(28 + 11 * blend),
-                255,
-            )
-            draw.line((x, 0, x, height), fill=color)
-
-    title = session.get("company_name") or "Session"
-    host_name = session.get("host_name") or "Unknown host"
-    title_font = _fit_banner_font(title, 104, 940, bold=True)
-    host_font = _fit_banner_font(f"Hosted by {host_name[:48]}", 42, 820)
-
-    def centered_text(
-        text: str,
-        y: int,
-        font: ImageFont.ImageFont,
-        fill: tuple[int, int, int],
-    ) -> None:
-        draw.text((width // 2, y), text, font=font, fill=fill, anchor="mm")
-
-    draw.text(
-        (width // 2 + 3, 82 + 3),
-        title,
-        font=title_font,
-        fill=(4, 7, 12, 230),
-        anchor="mm",
-    )
-    centered_text(title, 82, title_font, (255, 255, 255))
-    centered_text(f"Hosted by {host_name[:48]}", 153, host_font, (224, 231, 242))
-
-    buffer = BytesIO()
-    image.convert("RGB").save(buffer, format="PNG", optimize=True)
-    buffer.seek(0)
-    return discord.File(buffer, filename="session_banner.png")
+async def load_roster(session_id: int) -> tuple[list[int], list[dict], dict[int, int | None]]:
+    """Returns (player ids in join order, the session's teams, user id -> team position)."""
+    player_teams = await database.get_player_teams(session_id)
+    teams = await database.get_session_teams(session_id)
+    return list(player_teams), teams, player_teams
 
 
 async def sync_session_thread_member(
@@ -350,17 +286,18 @@ class EditLimitModal(discord.ui.Modal, title="Change Player Limit"):
 
 
 class HostSettingsControlView(discord.ui.LayoutView):
-    def __init__(self, session_id: int, bot: commands.Bot, session: dict) -> None:
+    def __init__(
+        self,
+        session_id: int,
+        bot: commands.Bot,
+        session: dict,
+        teams: list[dict] | None = None,
+    ) -> None:
         super().__init__(timeout=180)
         self.session_id = session_id
         self.bot = bot
-        self.summary = discord.ui.TextDisplay(
-            f"# Host Settings\n"
-            f"**Session ID:** #{session_id}\n"
-            f"**{session['company_name']}**\n"
-            f"Server: {session.get('server_name') or 'Not specified'}\n"
-            f"Current player limit: {session['max_players']}"
-        )
+        self.teams = teams or []
+        self.summary = discord.ui.TextDisplay(self._summary_text(session))
         limit_values = [1, 2, 4, 5, 8, 10, 12, 15, 20, 25, 30, 40, 50, 75, 100]
         if session["max_players"] not in limit_values:
             limit_values.append(session["max_players"])
@@ -393,19 +330,34 @@ class HostSettingsControlView(discord.ui.LayoutView):
         self.custom_limit_button.callback = self._change_limit
         self.cancel_button.callback = self._cancel_session
         self.controls.add_item(self.server_button)
-        self.controls.add_item(self.custom_limit_button)
+        if not self.teams:
+            self.controls.add_item(self.custom_limit_button)
         self.controls.add_item(self.cancel_button)
 
-        self.add_item(
-            discord.ui.Container(
-                self.summary,
-                discord.ui.Separator(spacing=discord.SeparatorSpacing.large),
+        children: list[discord.ui.Item] = [
+            self.summary,
+            discord.ui.Separator(spacing=discord.SeparatorSpacing.large),
+        ]
+        if not self.teams:
+            children.extend([
                 discord.ui.TextDisplay("Choose a common limit below, or use Custom Limit."),
                 self.limit_row,
                 discord.ui.Separator(spacing=discord.SeparatorSpacing.large),
-                self.controls,
-            )
+            ])
+        children.append(self.controls)
+        self.add_item(discord.ui.Container(*children))
+
+    def _summary_text(self, session: dict) -> str:
+        text = (
+            f"# Host Settings\n"
+            f"**Session ID:** #{self.session_id}\n"
+            f"**{session['company_name']}**\n"
+            f"Server: {session.get('server_name') or 'Not specified'}\n"
         )
+        if self.teams:
+            team_list = ", ".join(f"{team['name']} ({team['slots']})" for team in self.teams)
+            return text + f"Teams: {team_list}\n-# Total players: {session['max_players']}"
+        return text + f"Current player limit: {session['max_players']}"
 
     async def _change_server(self, interaction: discord.Interaction) -> None:
         if await get_host_settings_session(interaction, self.session_id) is None:
@@ -436,12 +388,7 @@ class HostSettingsControlView(discord.ui.LayoutView):
         cog = self.bot.get_cog("session")
         if cog:
             await cog._update_message(updated_session, updated_session["status"], SessionView(self.session_id))
-        self.summary.content = (
-            f"# Host Settings\n**Session ID:** #{self.session_id}\n"
-            f"**{updated_session['company_name']}**\n"
-            f"Server: {updated_session.get('server_name') or 'Not specified'}\n"
-            f"Current player limit: {value}"
-        )
+        self.summary.content = self._summary_text(updated_session)
         await interaction.response.edit_message(view=self)
         await interaction.followup.send(
             f"Player limit updated to **{value}** for session #{self.session_id}.",
@@ -474,6 +421,95 @@ class HostSettingsControlView(discord.ui.LayoutView):
             )
 
 
+def count_team_members(player_teams: dict[int, int | None], position: int) -> int:
+    return sum(1 for team_position in player_teams.values() if team_position == position)
+
+
+class TeamPickerView(discord.ui.LayoutView):
+    """Private dropdown shown after pressing Join on a session that has teams."""
+
+    def __init__(
+        self,
+        session_id: int,
+        teams: list[dict],
+        player_teams: dict[int, int | None],
+        user_id: int,
+    ) -> None:
+        super().__init__(timeout=120)
+        self.session_id = session_id
+        self.teams = {team["position"]: team for team in teams}
+        current = player_teams.get(user_id)
+        options = []
+        full_names = []
+        for team in teams:
+            taken = count_team_members(player_teams, team["position"])
+            if team["position"] == current:
+                continue
+            if taken >= team["slots"]:
+                full_names.append(team["name"])
+                continue
+            options.append(discord.SelectOption(
+                label=team["name"],
+                value=str(team["position"]),
+                description=f"{taken}/{team['slots']} taken",
+            ))
+        self.has_choices = bool(options)
+
+        if current is not None and current in self.teams:
+            intro = f"You're on **{self.teams[current]['name']}**. Pick another team to switch."
+        else:
+            intro = "Pick the team you want to join."
+        if full_names:
+            intro += f"\n-# Full: {', '.join(full_names)}"
+        self.status = discord.ui.TextDisplay(intro)
+        children: list[discord.ui.Item] = [self.status]
+        if options:
+            self.select = discord.ui.Select(placeholder="Choose a team", options=options)
+            self.select.callback = self._team_selected
+            children.append(discord.ui.ActionRow(self.select))
+        self.add_item(discord.ui.Container(*children))
+
+    async def _team_selected(self, interaction: discord.Interaction) -> None:
+        position = int(self.select.values[0])
+        team_name = self.teams[position]["name"]
+        session = await database.get_session(self.session_id)
+        if session is None or session["status"] != "pending":
+            await interaction.response.edit_message(
+                view=build_notice_view("This session is no longer open.")
+            )
+            return
+        result = await database.join_team(self.session_id, interaction.user.id, position)
+        notices = {
+            "joined": f"✅ You joined as **{team_name}**.",
+            "switched": f"✅ You switched to **{team_name}**.",
+            "same": f"You're already on **{team_name}**.",
+            "full": f"**{team_name}** just filled up. Press Join again to pick another team.",
+            "missing": "That team no longer exists. Press Join again.",
+        }
+        await interaction.response.edit_message(view=build_notice_view(notices[result]))
+        if result == "joined":
+            await sync_session_thread_member(interaction.client, session, interaction.user, add=True)
+        if result in {"joined", "switched"}:
+            cog = interaction.client.get_cog("session")
+            if cog:
+                await cog._update_message(session, "pending", SessionView(self.session_id))
+
+    async def on_error(
+        self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item
+    ) -> None:
+        logger.exception("Team picker failed", exc_info=error)
+        if not interaction.response.is_done():
+            await interaction.response.send_message(
+                "Something went wrong while joining. Please try again.", ephemeral=True
+            )
+
+
+def build_notice_view(text: str) -> discord.ui.LayoutView:
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.Container(discord.ui.TextDisplay(text)))
+    return view
+
+
 class SessionView(discord.ui.LayoutView):
     def __init__(
         self,
@@ -482,17 +518,11 @@ class SessionView(discord.ui.LayoutView):
     ) -> None:
         super().__init__(timeout=None)
         self.session_id = session_id
-        self.banner = discord.ui.MediaGallery()
-        self.banner.add_item(
-            media="attachment://session_banner.png",
-            description="Session banner",
-        )
         self.header = discord.ui.TextDisplay(f"# Session {session_id}")
         self.description = discord.ui.TextDisplay("No description provided.")
         self.schedule = discord.ui.TextDisplay("Starts\nNot scheduled")
         self.players = discord.ui.TextDisplay("Players (0/0)\nNo players joined yet.")
         children = [self.header, self.description, self.schedule, self.players]
-        self.add_item(self.banner)
         if show_controls:
             self.controls = discord.ui.ActionRow()
             self.join_button = discord.ui.Button(
@@ -519,8 +549,16 @@ class SessionView(discord.ui.LayoutView):
             ])
         self.container = discord.ui.Container(*children)
         self.add_item(self.container)
-    def set_session_content(self, session: dict, player_ids: list[int] | None = None) -> None:
-        header, description, schedule, players = build_session_sections(session, player_ids)
+    def set_session_content(
+        self,
+        session: dict,
+        player_ids: list[int] | None = None,
+        teams: list[dict] | None = None,
+        player_teams: dict[int, int | None] | None = None,
+    ) -> None:
+        header, description, schedule, players = build_session_sections(
+            session, player_ids, teams, player_teams
+        )
         self.header.content = header
         self.description.content = description
         self.schedule.content = schedule
@@ -531,7 +569,20 @@ class SessionView(discord.ui.LayoutView):
         if session is None or session["status"] != "pending":
             await interaction.response.send_message("This session is no longer open.", ephemeral=True)
             return
-        count = await database.count_players(self.session_id)
+        player_ids, teams, player_teams = await load_roster(self.session_id)
+        if teams:
+            picker = TeamPickerView(self.session_id, teams, player_teams, interaction.user.id)
+            if not picker.has_choices:
+                message = (
+                    "You already joined, and every other team is full."
+                    if interaction.user.id in player_teams
+                    else "Every team in this session is full."
+                )
+                await interaction.response.send_message(message, ephemeral=True)
+                return
+            await interaction.response.send_message(view=picker, ephemeral=True)
+            return
+        count = len(player_ids)
         if not has_room(count, session["max_players"]):
             await interaction.response.send_message("This session is full.", ephemeral=True)
             return
@@ -540,11 +591,10 @@ class SessionView(discord.ui.LayoutView):
             await interaction.response.send_message("You already joined this session.", ephemeral=True)
             return
         await sync_session_thread_member(interaction.client, session, interaction.user, add=True)
-        player_ids = await database.get_players(self.session_id)
-        self.set_session_content(session, player_ids)
+        self.set_session_content(session, *await load_roster(self.session_id))
         await interaction.response.edit_message(
             view=self,
-            attachments=[build_session_banner(session)],
+            attachments=[],
             allowed_mentions=NO_MENTIONS,
         )
 
@@ -558,11 +608,10 @@ class SessionView(discord.ui.LayoutView):
             await interaction.response.send_message("You hadn't joined this session.", ephemeral=True)
             return
         await sync_session_thread_member(interaction.client, session, interaction.user, add=False)
-        player_ids = await database.get_players(self.session_id)
-        self.set_session_content(session, player_ids)
+        self.set_session_content(session, *await load_roster(self.session_id))
         await interaction.response.edit_message(
             view=self,
-            attachments=[build_session_banner(session)],
+            attachments=[],
             allowed_mentions=NO_MENTIONS,
         )
 
@@ -571,7 +620,8 @@ class SessionView(discord.ui.LayoutView):
         if session is None:
             return
 
-        view = HostSettingsControlView(self.session_id, interaction.client, session)
+        teams = await database.get_session_teams(self.session_id)
+        view = HostSettingsControlView(self.session_id, interaction.client, session, teams)
         await interaction.response.send_message(
             view=view,
             ephemeral=True,
@@ -588,6 +638,303 @@ class SessionView(discord.ui.LayoutView):
             await interaction.response.send_message(
                 "Something went wrong while updating this session. Please try again.",
                 ephemeral=True,
+            )
+
+
+class SessionDraft:
+    """What the host has filled in so far on the /session host panel."""
+
+    def __init__(self, default_host_name: str) -> None:
+        self.company_name = ""
+        self.description = ""
+        self.host_name = default_host_name
+        self.server_name = ""
+        self.date_text = ""
+        self.time_text = ""
+        self.start_dt: datetime | None = None
+        self.max_players: int | None = None
+        self.teams: list[tuple[str, int]] = []
+        self.logo_url: str | None = None
+
+    @property
+    def total_players(self) -> int | None:
+        return sum(slots for _, slots in self.teams) if self.teams else self.max_players
+
+    def missing_parts(self) -> list[str]:
+        missing = []
+        if not self.company_name or not self.description:
+            missing.append("Details")
+        if self.start_dt is None:
+            missing.append("Start Time")
+        if self.total_players is None:
+            missing.append("Players")
+        return missing
+
+
+def labeled(text: str, component: discord.ui.Item, description: str | None = None) -> discord.ui.Label:
+    return discord.ui.Label(text=text, description=description, component=component)
+
+
+class SetupDetailsModal(discord.ui.Modal, title="Session Details"):
+    def __init__(self, panel: "SessionSetupView") -> None:
+        super().__init__()
+        self.panel = panel
+        draft = panel.draft
+        self.company_name = discord.ui.TextInput(
+            max_length=100, default=draft.company_name or None,
+            placeholder="Flodo County Consolidated School District",
+        )
+        self.description = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph, max_length=1000,
+            default=draft.description or None,
+            placeholder="What players should know, such as roleplay or construction details",
+        )
+        self.host_name = discord.ui.TextInput(
+            required=False, max_length=48, default=draft.host_name or None,
+        )
+        self.server_name = discord.ui.TextInput(
+            required=False, max_length=100, default=draft.server_name or None,
+            placeholder="e.g. US East - Server 1",
+        )
+        self.add_item(labeled("Company name", self.company_name, "What players search for in-game"))
+        self.add_item(labeled("Description", self.description))
+        self.add_item(labeled("Hosted by", self.host_name, "Name shown under the title"))
+        self.add_item(labeled("Server name (optional)", self.server_name))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        draft = self.panel.draft
+        draft.company_name = self.company_name.value.strip()
+        draft.description = self.description.value.strip()
+        draft.host_name = self.host_name.value.strip() or interaction.user.display_name
+        draft.server_name = self.server_name.value.strip()
+        await self.panel.refresh(interaction)
+
+
+class SetupTimeModal(discord.ui.Modal, title="Start Time (UTC)"):
+    def __init__(self, panel: "SessionSetupView") -> None:
+        super().__init__()
+        self.panel = panel
+        draft = panel.draft
+        now = datetime.now(timezone.utc)
+        self.date = discord.ui.TextInput(
+            max_length=10, default=draft.date_text or None,
+            placeholder=(now + timedelta(days=1)).strftime("%Y-%m-%d"),
+        )
+        self.time = discord.ui.TextInput(
+            max_length=5, default=draft.time_text or None, placeholder="18:30",
+        )
+        self.add_item(labeled("Date", self.date, "Format: YYYY-MM-DD"))
+        self.add_item(labeled(
+            "Time (UTC, 24-hour)", self.time, f"Format: HH:MM. It's {now:%H:%M} UTC right now."
+        ))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        draft = self.panel.draft
+        draft.date_text = self.date.value.strip()
+        draft.time_text = self.time.value.strip()
+        try:
+            draft.start_dt = parse_session_datetime(draft.date_text, draft.time_text)
+        except ValueError as error:
+            draft.start_dt = None
+            await self.panel.refresh(interaction, error=str(error))
+            return
+        await self.panel.refresh(interaction)
+
+
+class SetupPlayersModal(discord.ui.Modal, title="Players & Teams"):
+    def __init__(self, panel: "SessionSetupView") -> None:
+        super().__init__()
+        self.panel = panel
+        draft = panel.draft
+        self.teams = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph, required=False, max_length=600,
+            default="\n".join(f"{name}: {slots}" for name, slots in draft.teams) or None,
+            placeholder="Bus Driver: 20\nPolice: 5\nEMS: 5",
+        )
+        self.max_players = discord.ui.TextInput(
+            required=False, max_length=4,
+            default=str(draft.max_players) if draft.max_players and not draft.teams else None,
+            placeholder="30",
+        )
+        self.add_item(labeled(
+            "Teams (optional)", self.teams,
+            "One per line as Name: slots. The total is added up for you.",
+        ))
+        self.add_item(labeled("Max players (only without teams)", self.max_players))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        draft = self.panel.draft
+        try:
+            teams = parse_teams(self.teams.value)
+            max_text = self.max_players.value.strip()
+            if teams:
+                max_players = None
+            elif max_text:
+                if not max_text.isdigit():
+                    raise ValueError("Max players must be a whole number.")
+                max_players = validate_max_players(int(max_text))
+            else:
+                raise ValueError("Enter some teams, or a max player count for a session without teams.")
+        except ValueError as error:
+            await self.panel.refresh(interaction, error=str(error))
+            return
+        draft.teams = teams
+        draft.max_players = max_players
+        await self.panel.refresh(interaction)
+
+
+class SetupLogoModal(discord.ui.Modal, title="Session Logo"):
+    def __init__(self, panel: "SessionSetupView") -> None:
+        super().__init__()
+        self.panel = panel
+        self.upload = discord.ui.FileUpload(min_values=1, max_values=1)
+        self.add_item(labeled("Logo image", self.upload, "PNG, JPG, GIF or WebP"))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        logo = self.upload.values[0] if self.upload.values else None
+        if logo is None or not is_image_attachment(logo.content_type):
+            await self.panel.refresh(interaction, error="The logo must be an image file.")
+            return
+        self.panel.draft.logo_url = logo.url
+        await self.panel.refresh(interaction)
+
+
+class SessionSetupView(discord.ui.LayoutView):
+    """The private panel /session host opens. Nothing is saved until the host presses Post."""
+
+    def __init__(self, cog: "Session", host: discord.abc.User) -> None:
+        super().__init__(timeout=900)
+        self.cog = cog
+        self.host_id = host.id
+        self.draft = SessionDraft(getattr(host, "display_name", host.name))
+        self.posted = False
+        self.render()
+
+    def render(self, error: str | None = None) -> None:
+        self.clear_items()
+        draft = self.draft
+        if self.posted:
+            return
+
+        def mark(done: bool) -> str:
+            return "✅" if done else "⬜"
+
+        details = (
+            f"**{draft.company_name}** · Hosted by {draft.host_name}"
+            + (f" · Server: {draft.server_name}" if draft.server_name else "")
+            if draft.company_name else "Not set"
+        )
+        start = (
+            f"<t:{int(draft.start_dt.timestamp())}:F> (<t:{int(draft.start_dt.timestamp())}:R>)"
+            if draft.start_dt else "Not set"
+        )
+        if draft.teams:
+            players = (
+                ", ".join(f"{name} ({slots})" for name, slots in draft.teams)
+                + f" · {draft.total_players} total"
+            )
+        elif draft.max_players:
+            players = f"{draft.max_players} players, no teams"
+        else:
+            players = "Not set"
+        summary = (
+            "# Host a Session\n"
+            "-# Fill in each part, then press Post Session. Only you can see this panel.\n\n"
+            f"{mark(bool(draft.company_name and draft.description))} **Details** — {details}\n"
+            f"{mark(draft.start_dt is not None)} **Start time** — {start}\n"
+            f"{mark(draft.total_players is not None)} **Players** — {players}\n"
+            f"{mark(draft.logo_url is not None)} **Logo** — {'Added' if draft.logo_url else 'Optional'}"
+        )
+        if error:
+            summary += f"\n\n⚠️ {error}"
+
+        edit_row = discord.ui.ActionRow()
+        for label, emoji, modal in (
+            ("Details", "📝", SetupDetailsModal),
+            ("Start Time", "🕒", SetupTimeModal),
+            ("Players & Teams", "👥", SetupPlayersModal),
+            ("Logo", "🖼️", SetupLogoModal),
+        ):
+            button = discord.ui.Button(label=label, emoji=emoji, style=discord.ButtonStyle.grey)
+            button.callback = self._opener(modal)
+            edit_row.add_item(button)
+
+        post_button = discord.ui.Button(
+            label="Post Session", style=discord.ButtonStyle.green,
+            disabled=bool(draft.missing_parts()),
+        )
+        post_button.callback = self._post
+        discard_button = discord.ui.Button(label="Discard", style=discord.ButtonStyle.grey)
+        discard_button.callback = self._discard
+        self.add_item(discord.ui.Container(
+            discord.ui.TextDisplay(summary),
+            discord.ui.Separator(spacing=discord.SeparatorSpacing.large),
+            edit_row,
+            discord.ui.ActionRow(post_button, discard_button),
+        ))
+
+    async def refresh(self, interaction: discord.Interaction, error: str | None = None) -> None:
+        self.render(error)
+        await interaction.response.edit_message(view=self)
+
+    def _opener(self, modal_class: type[discord.ui.Modal]):
+        async def open_modal(interaction: discord.Interaction) -> None:
+            await interaction.response.send_modal(modal_class(self))
+        return open_modal
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id == self.host_id
+
+    async def _discard(self, interaction: discord.Interaction) -> None:
+        self.posted = True
+        self.stop()
+        await interaction.response.edit_message(view=build_notice_view("Session setup discarded."))
+
+    async def _post(self, interaction: discord.Interaction) -> None:
+        draft = self.draft
+        missing = draft.missing_parts()
+        if missing:
+            await self.refresh(interaction, error=f"Still missing: {', '.join(missing)}.")
+            return
+        if draft.start_dt <= datetime.now(timezone.utc):
+            draft.start_dt = None
+            await self.refresh(interaction, error="That start time has already passed. Pick a new one.")
+            return
+
+        self.posted = True
+        self.stop()
+        await interaction.response.edit_message(view=build_notice_view("Posting session..."))
+        session_id = await database.create_session(
+            guild_id=interaction.guild_id,
+            channel_id=interaction.channel_id,
+            host_id=interaction.user.id,
+            company_name=draft.company_name,
+            max_players=draft.total_players,
+            start_time_utc=draft.start_dt,
+            description=draft.description,
+            logo_url=draft.logo_url,
+            server_name=draft.server_name or None,
+            host_name=draft.host_name,
+        )
+        if draft.teams:
+            await database.set_session_teams(session_id, draft.teams)
+        session = await database.get_session(session_id)
+        view = SessionView(session_id)
+        view.set_session_content(session, [], await database.get_session_teams(session_id), {})
+        message = await interaction.channel.send(view=view, allowed_mentions=NO_MENTIONS)
+        await database.set_session_message(session_id, message.id)
+        await interaction.edit_original_response(view=build_notice_view(
+            f"✅ Session **#{session_id}** posted. "
+            f"Use Host Settings on the post, or `/session cancel {session_id}`, to manage it."
+        ))
+
+    async def on_error(
+        self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item
+    ) -> None:
+        logger.exception("Session setup panel failed", exc_info=error)
+        if not interaction.response.is_done():
+            await interaction.response.send_message(
+                "Something went wrong with the setup panel. Please try again.", ephemeral=True
             )
 
 
@@ -608,75 +955,11 @@ class Session(commands.GroupCog, name="session"):
             f"{role.mention} can now host sessions.", ephemeral=True
         )
 
-    @app_commands.command(name="host", description="Host a new session")
-    @app_commands.describe(
-        company_name="The company name (this is what players search for in-game)",
-        max_players="Maximum number of players",
-        year="Start year (UTC)",
-        month="Start month, 1-12 (UTC)",
-        day="Start day, 1-31 (UTC)",
-        hour="Start hour, 0-23 (UTC)",
-        minute="Start minute, 0-59 (UTC)",
-        host_name="Optional name to show after 'Hosted by'",
-        server_name="Optional server name or location where the session will take place",
-        description="What players should know, such as roleplay or construction details",
-        logo="Optional logo image shown on the session card",
-    )
+    @app_commands.command(name="host", description="Open the panel to host a new session")
     @require_host_role()
-    async def host(
-        self,
-        interaction: discord.Interaction,
-        company_name: str,
-        max_players: Range[int, 1, None],
-        year: int,
-        month: Range[int, 1, 12],
-        day: Range[int, 1, 31],
-        hour: Range[int, 0, 23],
-        minute: Range[int, 0, 59],
-        description: str,
-        host_name: str | None = None,
-        server_name: str | None = None,
-        logo: discord.Attachment | None = None,
-    ) -> None:
-        try:
-            max_players = validate_max_players(max_players)
-            start_dt = build_session_datetime(year, month, day, hour, minute)
-        except ValueError as e:
-            await interaction.response.send_message(str(e), ephemeral=True)
-            return
-
-        if logo is not None and not is_image_attachment(logo.content_type):
-            await interaction.response.send_message("Logo must be an image file.", ephemeral=True)
-            return
-
-        session_id = await database.create_session(
-            guild_id=interaction.guild_id,
-            channel_id=interaction.channel_id,
-            host_id=interaction.user.id,
-            company_name=company_name,
-            max_players=max_players,
-            start_time_utc=start_dt,
-            description=description,
-            logo_url=logo.url if logo else None,
-            server_name=server_name,
-            host_name=host_name.strip() if host_name and host_name.strip() else interaction.user.display_name,
-        )
-        banner_paths = get_banner_paths()
-        banner_index = await database.get_next_banner_index(len(banner_paths))
-        await database.set_session_banner_index(session_id, banner_index)
-        session = await database.get_session(session_id)
-        view = SessionView(session_id)
-        view.set_session_content(session, [])
-        await interaction.response.defer(ephemeral=True)
-        message = await interaction.channel.send(
-            view=view,
-            file=build_session_banner(session),
-            allowed_mentions=NO_MENTIONS,
-        )
-        await database.set_session_message(session_id, message.id)
-        await interaction.followup.send(
-            f"✅ Session **#{session_id}** created. Use `/session cancel {session_id}` to cancel it.",
-            ephemeral=True,
+    async def host(self, interaction: discord.Interaction) -> None:
+        await interaction.response.send_message(
+            view=SessionSetupView(self, interaction.user), ephemeral=True
         )
 
     @commands.Cog.listener()
@@ -787,6 +1070,11 @@ class Session(commands.GroupCog, name="session"):
             )
             return
 
+        if await database.get_session_teams(session_id):
+            await interaction.response.send_message(
+                "This session uses teams, so its limit is the total of the team slots.", ephemeral=True
+            )
+            return
         count = await database.count_players(session_id)
         try:
             val = validate_max_players(max_players, current_count=count)
@@ -843,11 +1131,11 @@ class Session(commands.GroupCog, name="session"):
             )
             return
 
-        player_ids = await database.get_players(session_id)
-        if not player_ids:
+        player_ids, teams, player_teams = await load_roster(session_id)
+        if not player_ids and not teams:
             body = "No one has joined yet."
         else:
-            body = "\n".join(f"<@{uid}>" for uid in player_ids)
+            body = build_player_list(player_ids, teams, player_teams)
         content = add_brand_footer(
             f"**Players — {session['company_name']} (Session #{session_id})**\n\n{body}",
             f"{len(player_ids)}/{session['max_players']} joined",
@@ -880,9 +1168,8 @@ class Session(commands.GroupCog, name="session"):
         if session is None or session["guild_id"] != str(interaction.guild_id):
             await interaction.response.send_message("Session not found.", ephemeral=True)
             return
-        player_ids = await database.get_players(session_id)
         await interaction.response.send_message(
-            content=build_session_content(session, player_ids), ephemeral=True
+            content=build_session_content(session, *await load_roster(session_id)), ephemeral=True
         )
 
     @app_commands.command(name="show", description="Repost a session's Join/Leave message for everyone")
@@ -892,15 +1179,14 @@ class Session(commands.GroupCog, name="session"):
         if session is None or session["guild_id"] != str(interaction.guild_id):
             await interaction.response.send_message("Session not found.", ephemeral=True)
             return
-        player_ids = await database.get_players(session_id)
-        content = build_session_content(session, player_ids)
+        roster = await load_roster(session_id)
+        content = build_session_content(session, *roster)
         view = SessionView(session_id) if session["status"] == "pending" else None
         if view is not None:
-            view.set_session_content(session, player_ids)
+            view.set_session_content(session, *roster)
         await interaction.response.send_message(
             content=content if view is None else None,
             view=view,
-            attachments=[build_session_banner(session)] if view is not None else [],
             allowed_mentions=NO_MENTIONS,
         )
 
@@ -935,8 +1221,18 @@ class Session(commands.GroupCog, name="session"):
         )
 
     @app_commands.command(name="add", description="Add a player to a pending session (host/admin only)")
-    @app_commands.describe(session_id="The ID of the session", user="The player to add")
-    async def add(self, interaction: discord.Interaction, session_id: int, user: discord.Member) -> None:
+    @app_commands.describe(
+        session_id="The ID of the session",
+        user="The player to add",
+        team="The team to put them on (only for sessions with teams)",
+    )
+    async def add(
+        self,
+        interaction: discord.Interaction,
+        session_id: int,
+        user: discord.Member,
+        team: str | None = None,
+    ) -> None:
         session = await database.get_session(session_id)
         if session is None or session["guild_id"] != str(interaction.guild_id):
             await interaction.response.send_message("Session not found.", ephemeral=True)
@@ -954,21 +1250,61 @@ class Session(commands.GroupCog, name="session"):
             return
 
         await interaction.response.defer(ephemeral=True)
-        count = await database.count_players(session_id)
-        if not has_room(count, session["max_players"]):
-            await interaction.followup.send("This session is full.", ephemeral=True)
-            return
-        if not await database.add_player(session_id, user.id):
-            await interaction.followup.send(
-                f"{user.mention} is already in this session.", ephemeral=True
+        teams = await database.get_session_teams(session_id)
+        if teams:
+            chosen = next(
+                (t for t in teams if team and (t["name"].lower() == team.strip().lower() or str(t["position"]) == team)),
+                None,
             )
-            return
+            if chosen is None:
+                names = ", ".join(t["name"] for t in teams)
+                await interaction.followup.send(
+                    f"Pick a team for {user.mention} with the `team` option: {names}.", ephemeral=True
+                )
+                return
+            result = await database.join_team(session_id, user.id, chosen["position"])
+            if result in {"full", "same", "missing"}:
+                notices = {
+                    "full": f"**{chosen['name']}** is full.",
+                    "same": f"{user.mention} is already on **{chosen['name']}**.",
+                    "missing": "That team no longer exists.",
+                }
+                await interaction.followup.send(notices[result], ephemeral=True)
+                return
+            done = (
+                f"{'Moved' if result == 'switched' else 'Added'} {user.mention} "
+                f"to **{chosen['name']}** in session #{session_id}."
+            )
+        else:
+            count = await database.count_players(session_id)
+            if not has_room(count, session["max_players"]):
+                await interaction.followup.send("This session is full.", ephemeral=True)
+                return
+            if not await database.add_player(session_id, user.id):
+                await interaction.followup.send(
+                    f"{user.mention} is already in this session.", ephemeral=True
+                )
+                return
+            result = "joined"
+            done = f"Added {user.mention} to session #{session_id}."
 
-        await sync_session_thread_member(self.bot, session, user, add=True)
+        if result == "joined":
+            await sync_session_thread_member(self.bot, session, user, add=True)
         await self._update_message(session, "pending", view=SessionView(session_id))
-        await interaction.followup.send(
-            f"Added {user.mention} to session #{session_id}.", ephemeral=True
-        )
+        await interaction.followup.send(done, ephemeral=True)
+
+    @add.autocomplete("team")
+    async def add_team_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        session_id = getattr(interaction.namespace, "session_id", None)
+        if not isinstance(session_id, int):
+            return []
+        teams = await database.get_session_teams(session_id)
+        return [
+            app_commands.Choice(name=t["name"], value=t["name"])
+            for t in teams if current.lower() in t["name"].lower()
+        ][:25]
 
     @app_commands.command(name="start", description="Force a pending session to start now (host/admin only)")
     @app_commands.describe(session_id="The ID of the session to start")
@@ -1067,7 +1403,7 @@ class Session(commands.GroupCog, name="session"):
         if is_host:
             sections.extend([
                 "**Host**\n"
-                    "`/session host` — host a new session\n"
+                    "`/session host` — open the panel to host a new session\n"
                     "`/session cancel <id>` — cancel a pending session\n"
                     "`/session setlimit <id> <limit>` — change player limit\n"
                     "`/session setserver <id> <server>` — change server location\n"
@@ -1075,7 +1411,7 @@ class Session(commands.GroupCog, name="session"):
                     "`/session end <id>` — end an active session\n"
                     "`/session players <id>` — view who joined a session\n"
                     "`/session kick <id> <user>` — remove a player from a session\n"
-                    "`/session add <id> <user>` — add a player to a session",
+                    "`/session add <id> <user> [team]` — add a player to a session",
             ])
         if is_admin:
             sections.extend([
@@ -1113,16 +1449,16 @@ class Session(commands.GroupCog, name="session"):
             message = await channel.fetch_message(int(session["message_id"]))
         except discord.NotFound:
             return
-        player_ids = await database.get_players(session["id"])
+        roster = await load_roster(session["id"])
         updated_session = {**session, "status": status}
         if isinstance(view, SessionView):
-            view.set_session_content(updated_session, player_ids)
+            view.set_session_content(updated_session, *roster)
         elif view is None:
             view = SessionView(session["id"], show_controls=False)
-            view.set_session_content(updated_session, player_ids)
+            view.set_session_content(updated_session, *roster)
         await message.edit(
             view=view,
-            attachments=[build_session_banner({**session, "status": status})],
+            attachments=[],
             allowed_mentions=NO_MENTIONS,
         )
 
