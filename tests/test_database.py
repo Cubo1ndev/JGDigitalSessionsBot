@@ -252,3 +252,31 @@ def test_get_active_sessions_for_guild_filters_by_status_and_guild(tmp_path):
         assert other_guild_active_id not in result_ids
 
     asyncio.run(run())
+
+
+def test_hidden_players_skip_limit_and_roster(tmp_path):
+    async def run():
+        database.set_path(str(tmp_path / "test.db"))
+        await database.init_db()
+
+        await database.set_admin_role(guild_id=1, role_id=77)
+        assert await database.get_admin_role(1) == 77
+        assert await database.get_admin_role(2) is None
+
+        session_id = await database.create_session(
+            guild_id=1, channel_id=2, host_id=3, company_name="Blue Bird",
+            max_players=1, start_time_utc=datetime.now(timezone.utc) + timedelta(days=1),
+        )
+        assert await database.add_player(session_id, 10) is True
+        assert await database.add_player(session_id, 20, hidden=True) is True
+        assert await database.add_player(session_id, 20, hidden=True) is False
+
+        assert await database.count_players(session_id) == 1
+        assert list(await database.get_player_teams(session_id)) == [10]
+        assert await database.get_hidden_players(session_id) == [20]
+        assert await database.get_players(session_id) == [10, 20]
+
+        assert await database.remove_player(session_id, 20) is True
+        assert await database.get_hidden_players(session_id) == []
+
+    asyncio.run(run())

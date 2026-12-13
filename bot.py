@@ -8,6 +8,7 @@ from cogs.sessions import SessionView
 COGS = [
     "cogs.community",
     "cogs.sessions",
+    "cogs.ping_guard",
 ]
 
 intents = discord.Intents.default()

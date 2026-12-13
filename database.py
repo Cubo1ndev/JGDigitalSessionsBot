@@ -55,10 +55,14 @@ async def init_db() -> None:
                 user_id    TEXT    NOT NULL,
                 joined_at  TEXT    NOT NULL,
                 team_position INTEGER,
+                hidden     INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (session_id, user_id)
             )
         """)
-        await _add_missing_columns(db, "session_players", {"team_position": "INTEGER"})
+        await _add_missing_columns(db, "session_players", {
+            "team_position": "INTEGER",
+            "hidden": "INTEGER NOT NULL DEFAULT 0",
+        })
         await db.execute("""
             CREATE TABLE IF NOT EXISTS session_teams (
                 session_id INTEGER NOT NULL,
@@ -70,6 +74,12 @@ async def init_db() -> None:
         """)
         await db.execute("""
             CREATE TABLE IF NOT EXISTS host_roles (
+                guild_id TEXT PRIMARY KEY,
+                role_id  TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS admin_roles (
                 guild_id TEXT PRIMARY KEY,
                 role_id  TEXT NOT NULL
             )
@@ -122,6 +132,25 @@ async def get_host_role(guild_id: int) -> int | None:
     async with aiosqlite.connect(_db_path) as db:
         async with db.execute(
             "SELECT role_id FROM host_roles WHERE guild_id = ?", (str(guild_id),)
+        ) as cur:
+            row = await cur.fetchone()
+    return int(row[0]) if row else None
+
+
+async def set_admin_role(guild_id: int, role_id: int) -> None:
+    async with aiosqlite.connect(_db_path) as db:
+        await db.execute(
+            "INSERT INTO admin_roles (guild_id, role_id) VALUES (?, ?) "
+            "ON CONFLICT(guild_id) DO UPDATE SET role_id = excluded.role_id",
+            (str(guild_id), str(role_id)),
+        )
+        await db.commit()
+
+
+async def get_admin_role(guild_id: int) -> int | None:
+    async with aiosqlite.connect(_db_path) as db:
+        async with db.execute(
+            "SELECT role_id FROM admin_roles WHERE guild_id = ?", (str(guild_id),)
         ) as cur:
             row = await cur.fetchone()
     return int(row[0]) if row else None
@@ -377,13 +406,13 @@ async def update_session_server_name(session_id: int, server_name: str | None) -
 
 # --- Session players ---
 
-async def add_player(session_id: int, user_id: int) -> bool:
-    """Returns False if the user already joined."""
+async def add_player(session_id: int, user_id: int, hidden: bool = False) -> bool:
+    """Returns False if the user already joined. Hidden players don't count toward the limit or roster."""
     async with aiosqlite.connect(_db_path) as db:
         try:
             await db.execute(
-                "INSERT INTO session_players (session_id, user_id, joined_at) VALUES (?, ?, ?)",
-                (session_id, str(user_id), _now()),
+                "INSERT INTO session_players (session_id, user_id, joined_at, hidden) VALUES (?, ?, ?, ?)",
+                (session_id, str(user_id), _now(), int(hidden)),
             )
         except aiosqlite.IntegrityError:
             return False
@@ -416,11 +445,22 @@ async def get_player_teams(session_id: int) -> dict[int, int | None]:
     """Maps each joined user id to their team position (None when the player has no team)."""
     async with aiosqlite.connect(_db_path) as db:
         async with db.execute(
-            "SELECT user_id, team_position FROM session_players WHERE session_id = ? ORDER BY joined_at",
+            "SELECT user_id, team_position FROM session_players "
+            "WHERE session_id = ? AND hidden = 0 ORDER BY joined_at",
             (session_id,),
         ) as cur:
             rows = await cur.fetchall()
     return {int(r[0]): r[1] for r in rows}
+
+
+async def get_hidden_players(session_id: int) -> list[int]:
+    async with aiosqlite.connect(_db_path) as db:
+        async with db.execute(
+            "SELECT user_id FROM session_players WHERE session_id = ? AND hidden = 1 ORDER BY joined_at",
+            (session_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+    return [int(r[0]) for r in rows]
 
 
 # --- Session teams ---
@@ -494,7 +534,7 @@ async def join_team(session_id: int, user_id: int, position: int) -> str:
 async def count_players(session_id: int) -> int:
     async with aiosqlite.connect(_db_path) as db:
         async with db.execute(
-            "SELECT COUNT(*) FROM session_players WHERE session_id = ?", (session_id,)
+            "SELECT COUNT(*) FROM session_players WHERE session_id = ? AND hidden = 0", (session_id,)
         ) as cur:
             row = await cur.fetchone()
     return row[0]

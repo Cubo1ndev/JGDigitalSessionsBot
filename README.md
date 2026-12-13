@@ -33,6 +33,14 @@ Everything is configured in code, not in the command:
 - Links, welcome text, rules, and FAQ: edit `community_content.py`. Empty URLs hide their button.
 - The **Rules** and **FAQ** buttons reply privately to whoever clicks them, in the same channel.
 
+## Hidden Session Admins
+
+Run `/session adminrole <role>` (administrators only). Members with that role who click **Join** are added as hidden admins. They don't count toward the player limit or appear on the roster, but they still get the session DMs and the private thread. Hosts and administrators can see them with `/session hidden <id>`.
+
+## Ping Guard
+
+`/noping add <user>`, `/noping remove <user>` and `/noping list` (administrators only) manage one AutoMod rule, **No pings (bot)**. The rule blocks any message that @mentions a protected user before it is sent and shows the sender a warning. Reply-pings (Reply with @ ON) can't be blocked, so the bot answers them with a warning that deletes itself. Up to 10 users can be protected. Administrators and members with Manage Server are exempt from AutoMod.
+
 ## Discord Permissions
 
 The bot needs permission to:
@@ -41,6 +49,7 @@ The bot needs permission to:
 - Create public and private threads, manage thread members, and send messages in threads.
 - Manage messages in session threads so non-attendees can be removed.
 - Send direct messages to attendees.
+- **Manage Server**, to create and edit the ping-guard AutoMod rule.
 - Give the Support Team role **View Channel** and **Send Messages in Threads** in the
   ticket parent channel.
 
@@ -55,6 +64,7 @@ cogs/sessions.py       Session commands, views, notifications, and scheduler
 database.py            SQLite persistence
 session_logic.py       Pure validation and date helpers
 checks.py              Host permission checks
+cogs/ping_guard.py     /noping AutoMod rule and reply-ping warnings
 tests/                 Community, database, and session-logic tests
 data/                  Runtime SQLite data
 docs/                  Privacy policy and terms of service

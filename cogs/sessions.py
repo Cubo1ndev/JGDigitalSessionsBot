@@ -569,6 +569,17 @@ class SessionView(discord.ui.LayoutView):
         if session is None or session["status"] != "pending":
             await interaction.response.send_message("This session is no longer open.", ephemeral=True)
             return
+        admin_role_id = await database.get_admin_role(interaction.guild_id)
+        if admin_role_id is not None and any(role.id == admin_role_id for role in interaction.user.roles):
+            if not await database.add_player(self.session_id, interaction.user.id, hidden=True):
+                await interaction.response.send_message("You already joined this session.", ephemeral=True)
+                return
+            await sync_session_thread_member(interaction.client, session, interaction.user, add=True)
+            await interaction.response.send_message(
+                "Joined as a hidden admin — you don't count toward the limit or show on the roster.",
+                ephemeral=True,
+            )
+            return
         player_ids, teams, player_teams = await load_roster(self.session_id)
         if teams:
             picker = TeamPickerView(self.session_id, teams, player_teams, interaction.user.id)
@@ -955,6 +966,15 @@ class Session(commands.GroupCog, name="session"):
             f"{role.mention} can now host sessions.", ephemeral=True
         )
 
+    @app_commands.command(name="adminrole", description="Set the role that joins sessions hidden, outside the player limit")
+    @app_commands.describe(role="Members with this role join sessions as hidden admins")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def adminrole(self, interaction: discord.Interaction, role: discord.Role) -> None:
+        await database.set_admin_role(interaction.guild_id, role.id)
+        await interaction.response.send_message(
+            f"{role.mention} now joins sessions as hidden admins.", ephemeral=True
+        )
+
     @app_commands.command(name="host", description="Open the panel to host a new session")
     @require_host_role()
     async def host(self, interaction: discord.Interaction) -> None:
@@ -1141,6 +1161,31 @@ class Session(commands.GroupCog, name="session"):
             f"{len(player_ids)}/{session['max_players']} joined",
         )
         await interaction.response.send_message(content=content, ephemeral=True)
+
+    @app_commands.command(name="hidden", description="View hidden admins in a session (host/admin only)")
+    @app_commands.describe(session_id="The ID of the session to view")
+    async def hidden(self, interaction: discord.Interaction, session_id: int) -> None:
+        session = await database.get_session(session_id)
+        if session is None or session["guild_id"] != str(interaction.guild_id):
+            await interaction.response.send_message("Session not found.", ephemeral=True)
+            return
+        if not can_manage_session(
+            is_administrator=interaction.user.guild_permissions.administrator,
+            is_original_host=interaction.user.id == int(session["host_id"]),
+        ):
+            await interaction.response.send_message(
+                "Only the host or an administrator can view this session's hidden admins.", ephemeral=True
+            )
+            return
+        hidden_ids = await database.get_hidden_players(session_id)
+        body = format_mentions(hidden_ids) if hidden_ids else "No hidden admins."
+        await interaction.response.send_message(
+            content=add_brand_footer(
+                f"**Hidden admins — {session['company_name']} (Session #{session_id})**\n\n{body}"
+            ),
+            ephemeral=True,
+            allowed_mentions=NO_MENTIONS,
+        )
 
     @app_commands.command(name="list", description="List upcoming sessions in this server")
     async def list_sessions(self, interaction: discord.Interaction) -> None:
@@ -1410,12 +1455,14 @@ class Session(commands.GroupCog, name="session"):
                     "`/session start <id>` — force a pending session to start now\n"
                     "`/session end <id>` — end an active session\n"
                     "`/session players <id>` — view who joined a session\n"
+                    "`/session hidden <id>` — view hidden admins in a session\n"
                     "`/session kick <id> <user>` — remove a player from a session\n"
                     "`/session add <id> <user> [team]` — add a player to a session",
             ])
         if is_admin:
             sections.extend([
-                "**Admin**\n`/session hostrole <role>` — set the role allowed to host sessions"
+                "**Admin**\n`/session hostrole <role>` — set the role allowed to host sessions\n"
+                "`/session adminrole <role>` — set the role that joins sessions hidden"
             ])
         await interaction.response.send_message(
             content=add_brand_footer("\n\n".join(sections)), ephemeral=True
@@ -1429,6 +1476,8 @@ class Session(commands.GroupCog, name="session"):
             await interaction.response.send_message(
                 "Only Discord server administrators can use this command.", ephemeral=True
             )
+
+    adminrole.error(hostrole_error)
 
     @host.error
     async def host_error(
