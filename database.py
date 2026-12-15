@@ -37,7 +37,10 @@ async def init_db() -> None:
                 server_name    TEXT,
                 server_code    TEXT,
                 reminder_sent  INTEGER NOT NULL DEFAULT 0,
-                start_dm_sent  INTEGER NOT NULL DEFAULT 0
+                start_dm_sent  INTEGER NOT NULL DEFAULT 0,
+                event_id       TEXT,
+                checkin_day_sent   INTEGER NOT NULL DEFAULT 0,
+                checkin_hours_sent INTEGER NOT NULL DEFAULT 0
             )
         """)
         await _add_missing_columns(db, "sessions", {
@@ -50,6 +53,9 @@ async def init_db() -> None:
             "host_name": "TEXT",
             "reminder_sent": "INTEGER NOT NULL DEFAULT 0",
             "start_dm_sent": "INTEGER NOT NULL DEFAULT 0",
+            "event_id": "TEXT",
+            "checkin_day_sent": "INTEGER NOT NULL DEFAULT 0",
+            "checkin_hours_sent": "INTEGER NOT NULL DEFAULT 0",
         })
         await db.execute("""
             CREATE TABLE IF NOT EXISTS session_players (
@@ -58,13 +64,47 @@ async def init_db() -> None:
                 joined_at  TEXT    NOT NULL,
                 team_position INTEGER,
                 hidden     INTEGER NOT NULL DEFAULT 0,
+                confirmed  INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (session_id, user_id)
             )
         """)
         await _add_missing_columns(db, "session_players", {
             "team_position": "INTEGER",
             "hidden": "INTEGER NOT NULL DEFAULT 0",
+            "confirmed": "INTEGER NOT NULL DEFAULT 0",
         })
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS session_waitlist (
+                session_id    INTEGER NOT NULL,
+                user_id       TEXT    NOT NULL,
+                team_position INTEGER,
+                joined_at     TEXT    NOT NULL,
+                PRIMARY KEY (session_id, user_id)
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS session_cohosts (
+                session_id INTEGER NOT NULL,
+                user_id    TEXT    NOT NULL,
+                PRIMARY KEY (session_id, user_id)
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS session_feedback (
+                session_id INTEGER NOT NULL,
+                user_id    TEXT    NOT NULL,
+                rating     INTEGER NOT NULL,
+                comment    TEXT,
+                updated_at TEXT    NOT NULL,
+                PRIMARY KEY (session_id, user_id)
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS user_timezones (
+                user_id  TEXT PRIMARY KEY,
+                timezone TEXT NOT NULL
+            )
+        """)
         await db.execute("""
             CREATE TABLE IF NOT EXISTS session_teams (
                 session_id INTEGER NOT NULL,
@@ -407,12 +447,42 @@ async def update_session_max_players(session_id: int, max_players: int) -> None:
 
 
 async def update_session_start_time(session_id: int, start_time_utc: datetime) -> None:
-    """Moves a session and re-arms its reminder and start DMs for the new time."""
+    """Moves a session and re-arms its reminder, start DM and check-ins for the new time."""
     async with aiosqlite.connect(_db_path) as db:
         await db.execute(
-            "UPDATE sessions SET start_time_utc = ?, reminder_sent = 0, start_dm_sent = 0 WHERE id = ?",
+            "UPDATE sessions SET start_time_utc = ?, reminder_sent = 0, start_dm_sent = 0, "
+            "checkin_day_sent = 0, checkin_hours_sent = 0 WHERE id = ?",
             (start_time_utc.isoformat(), session_id),
         )
+        await db.execute("UPDATE session_players SET confirmed = 0 WHERE session_id = ?", (session_id,))
+        await db.commit()
+
+
+async def update_session_details(
+    session_id: int, company_name: str, description: str, host_name: str | None
+) -> None:
+    async with aiosqlite.connect(_db_path) as db:
+        await db.execute(
+            "UPDATE sessions SET company_name = ?, description = ?, host_name = ? WHERE id = ?",
+            (company_name, description, host_name, session_id),
+        )
+        await db.commit()
+
+
+async def set_session_event(session_id: int, event_id: int | None) -> None:
+    async with aiosqlite.connect(_db_path) as db:
+        await db.execute(
+            "UPDATE sessions SET event_id = ? WHERE id = ?",
+            (str(event_id) if event_id else None, session_id),
+        )
+        await db.commit()
+
+
+async def mark_checkin_sent(session_id: int, which: str) -> None:
+    """which: 'day' or 'hours'. Sending the 5-hour check-in also closes the 24-hour one."""
+    columns = "checkin_day_sent = 1, checkin_hours_sent = 1" if which == "hours" else "checkin_day_sent = 1"
+    async with aiosqlite.connect(_db_path) as db:
+        await db.execute(f"UPDATE sessions SET {columns} WHERE id = ?", (session_id,))
         await db.commit()
 
 
@@ -479,6 +549,29 @@ async def get_player_teams(session_id: int) -> dict[int, int | None]:
         ) as cur:
             rows = await cur.fetchall()
     return {int(r[0]): r[1] for r in rows}
+
+
+async def set_player_confirmed(session_id: int, user_id: int) -> bool:
+    """Marks a player as coming. Returns False if they aren't in the session."""
+    async with aiosqlite.connect(_db_path) as db:
+        cur = await db.execute(
+            "UPDATE session_players SET confirmed = 1 WHERE session_id = ? AND user_id = ?",
+            (session_id, str(user_id)),
+        )
+        await db.commit()
+    return cur.rowcount > 0
+
+
+async def get_checkin_status(session_id: int) -> dict[int, bool]:
+    """Maps each visible player to whether they confirmed they're coming."""
+    async with aiosqlite.connect(_db_path) as db:
+        async with db.execute(
+            "SELECT user_id, confirmed FROM session_players "
+            "WHERE session_id = ? AND hidden = 0 ORDER BY joined_at",
+            (session_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+    return {int(r[0]): bool(r[1]) for r in rows}
 
 
 async def get_hidden_players(session_id: int) -> list[int]:
@@ -557,6 +650,221 @@ async def join_team(session_id: int, user_id: int, position: int) -> str:
             )
         await db.commit()
     return "joined" if existing is None else "switched"
+
+
+async def count_team_players(session_id: int) -> dict[int, int]:
+    async with aiosqlite.connect(_db_path) as db:
+        async with db.execute(
+            "SELECT team_position, COUNT(*) FROM session_players "
+            "WHERE session_id = ? AND team_position IS NOT NULL GROUP BY team_position",
+            (session_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+    return {r[0]: r[1] for r in rows}
+
+
+async def remove_waitlist_for_missing_teams(session_id: int, team_count: int) -> None:
+    async with aiosqlite.connect(_db_path) as db:
+        await db.execute(
+            "DELETE FROM session_waitlist WHERE session_id = ? AND team_position >= ?",
+            (session_id, team_count),
+        )
+        await db.commit()
+
+
+# --- Waitlist ---
+
+async def add_to_waitlist(session_id: int, user_id: int, team_position: int | None = None) -> bool:
+    """Returns False if the user is already on this session's waitlist."""
+    async with aiosqlite.connect(_db_path) as db:
+        try:
+            await db.execute(
+                "INSERT INTO session_waitlist (session_id, user_id, team_position, joined_at) VALUES (?, ?, ?, ?)",
+                (session_id, str(user_id), team_position, _now()),
+            )
+        except aiosqlite.IntegrityError:
+            return False
+        await db.commit()
+    return True
+
+
+async def remove_from_waitlist(session_id: int, user_id: int) -> bool:
+    async with aiosqlite.connect(_db_path) as db:
+        cur = await db.execute(
+            "DELETE FROM session_waitlist WHERE session_id = ? AND user_id = ?",
+            (session_id, str(user_id)),
+        )
+        await db.commit()
+    return cur.rowcount > 0
+
+
+async def get_waitlist(session_id: int) -> list[dict]:
+    """Waitlisted users in order: [{'user_id': int, 'team_position': int | None}]."""
+    async with aiosqlite.connect(_db_path) as db:
+        async with db.execute(
+            "SELECT user_id, team_position FROM session_waitlist WHERE session_id = ? ORDER BY joined_at",
+            (session_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+    return [{"user_id": int(r[0]), "team_position": r[1]} for r in rows]
+
+
+async def promote_from_waitlist(session_id: int) -> list[dict]:
+    """Moves waitlisted users into open spots, first come first served, in one transaction.
+
+    Returns the promoted entries ({'user_id', 'team_position'}). With teams, a user only fills a
+    spot on the team they waited for, so a later user can move up for a different team.
+    """
+    async with aiosqlite.connect(_db_path) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        async with db.execute("SELECT max_players FROM sessions WHERE id = ?", (session_id,)) as cur:
+            row = await cur.fetchone()
+        if row is None:
+            await db.rollback()
+            return []
+        max_players = row[0]
+        async with db.execute(
+            "SELECT position, slots FROM session_teams WHERE session_id = ?", (session_id,)
+        ) as cur:
+            slots = {r[0]: r[1] async for r in cur}
+        async with db.execute(
+            "SELECT team_position, COUNT(*) FROM session_players "
+            "WHERE session_id = ? AND hidden = 0 GROUP BY team_position",
+            (session_id,),
+        ) as cur:
+            taken = {r[0]: r[1] async for r in cur}
+        total = sum(taken.values())
+        async with db.execute(
+            "SELECT user_id, team_position FROM session_waitlist WHERE session_id = ? ORDER BY joined_at",
+            (session_id,),
+        ) as cur:
+            waiting = await cur.fetchall()
+        async with db.execute(
+            "SELECT user_id FROM session_players WHERE session_id = ?", (session_id,)
+        ) as cur:
+            already_in = {r[0] async for r in cur}
+
+        promoted = []
+        for user_id, position in waiting:
+            if user_id in already_in:
+                await db.execute(
+                    "DELETE FROM session_waitlist WHERE session_id = ? AND user_id = ?", (session_id, user_id)
+                )
+                continue
+            if slots:
+                if position not in slots or taken.get(position, 0) >= slots[position]:
+                    continue
+                taken[position] = taken.get(position, 0) + 1
+            elif total >= max_players:
+                break
+            total += 1
+            await db.execute(
+                "INSERT INTO session_players (session_id, user_id, joined_at, team_position) VALUES (?, ?, ?, ?)",
+                (session_id, user_id, _now(), position if slots else None),
+            )
+            await db.execute(
+                "DELETE FROM session_waitlist WHERE session_id = ? AND user_id = ?", (session_id, user_id)
+            )
+            promoted.append({"user_id": int(user_id), "team_position": position if slots else None})
+        await db.commit()
+    return promoted
+
+
+# --- Co-hosts ---
+
+async def add_cohost(session_id: int, user_id: int) -> bool:
+    async with aiosqlite.connect(_db_path) as db:
+        try:
+            await db.execute(
+                "INSERT INTO session_cohosts (session_id, user_id) VALUES (?, ?)", (session_id, str(user_id))
+            )
+        except aiosqlite.IntegrityError:
+            return False
+        await db.commit()
+    return True
+
+
+async def remove_cohost(session_id: int, user_id: int) -> bool:
+    async with aiosqlite.connect(_db_path) as db:
+        cur = await db.execute(
+            "DELETE FROM session_cohosts WHERE session_id = ? AND user_id = ?", (session_id, str(user_id))
+        )
+        await db.commit()
+    return cur.rowcount > 0
+
+
+async def get_cohosts(session_id: int) -> list[int]:
+    async with aiosqlite.connect(_db_path) as db:
+        async with db.execute(
+            "SELECT user_id FROM session_cohosts WHERE session_id = ?", (session_id,)
+        ) as cur:
+            return [int(r[0]) async for r in cur]
+
+
+# --- Feedback ---
+
+async def set_feedback_rating(session_id: int, user_id: int, rating: int) -> None:
+    """Saves or changes a player's 1-5 rating, keeping any comment they already wrote."""
+    async with aiosqlite.connect(_db_path) as db:
+        await db.execute(
+            "INSERT INTO session_feedback (session_id, user_id, rating, updated_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(session_id, user_id) DO UPDATE SET rating = excluded.rating, updated_at = excluded.updated_at",
+            (session_id, str(user_id), rating, _now()),
+        )
+        await db.commit()
+
+
+async def set_feedback_comment(session_id: int, user_id: int, comment: str | None) -> bool:
+    """Returns False if the player hasn't rated the session yet."""
+    async with aiosqlite.connect(_db_path) as db:
+        cur = await db.execute(
+            "UPDATE session_feedback SET comment = ?, updated_at = ? WHERE session_id = ? AND user_id = ?",
+            (comment, _now(), session_id, str(user_id)),
+        )
+        await db.commit()
+    return cur.rowcount > 0
+
+
+async def get_feedback_entry(session_id: int, user_id: int) -> dict | None:
+    async with aiosqlite.connect(_db_path) as db:
+        async with db.execute(
+            "SELECT rating, comment FROM session_feedback WHERE session_id = ? AND user_id = ?",
+            (session_id, str(user_id)),
+        ) as cur:
+            row = await cur.fetchone()
+    return {"rating": row[0], "comment": row[1]} if row else None
+
+
+async def get_feedback(session_id: int) -> list[dict]:
+    """All ratings for a session, oldest first: [{'rating': int, 'comment': str | None}]."""
+    async with aiosqlite.connect(_db_path) as db:
+        async with db.execute(
+            "SELECT rating, comment FROM session_feedback WHERE session_id = ? ORDER BY updated_at",
+            (session_id,),
+        ) as cur:
+            rows = await cur.fetchall()
+    return [{"rating": r[0], "comment": r[1]} for r in rows]
+
+
+# --- User timezones ---
+
+async def set_user_timezone(user_id: int, zone_name: str) -> None:
+    async with aiosqlite.connect(_db_path) as db:
+        await db.execute(
+            "INSERT INTO user_timezones (user_id, timezone) VALUES (?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET timezone = excluded.timezone",
+            (str(user_id), zone_name),
+        )
+        await db.commit()
+
+
+async def get_user_timezone(user_id: int) -> str | None:
+    async with aiosqlite.connect(_db_path) as db:
+        async with db.execute(
+            "SELECT timezone FROM user_timezones WHERE user_id = ?", (str(user_id),)
+        ) as cur:
+            row = await cur.fetchone()
+    return row[0] if row else None
 
 
 async def count_players(session_id: int) -> int:

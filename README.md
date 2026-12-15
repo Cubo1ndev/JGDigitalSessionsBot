@@ -33,6 +33,16 @@ Everything is configured in code, not in the command:
 - Links, welcome text, rules, and FAQ: edit `community_content.py`. Empty URLs hide their button.
 - The **Rules** and **FAQ** buttons reply privately to whoever clicks them, in the same channel.
 
+## Hosting Sessions
+
+- **Post:** `/session host` opens a private panel. Each post shows its session ID at the bottom, and the bot also creates a matching Discord event (Events tab) that it starts, ends or cancels along with the session.
+- **Your timezone:** run `/session timezone <zone>` once (for example `Europe/Amsterdam`). Times you type when hosting or changing a session are then in your own time instead of UTC.
+- **Manage:** `/session settings <id>` lets the host, co-hosts and administrators edit the details, start time, server, teams or player limit, or cancel. Edits update the post and the Discord event.
+- **Co-hosts:** `/session cohost add|remove|list <id>`. The host or an administrator picks co-hosts; co-hosts can use every host command for that session and join its private thread.
+- **Waitlist:** when a session (or a team) is full, Join puts players on a waitlist. When a spot opens (someone leaves, is kicked, says they can't come, or the limit grows), the next person moves in automatically and gets a DM.
+- **Check-ins:** 24 hours and 5 hours before the start, players who haven't confirmed get a DM with **I'm coming** and **Can't make it**. Can't make it frees their spot for the waitlist. Hosts see who confirmed with `/session players <id>`. Moving the start time resets check-ins.
+- **Feedback:** when a host runs `/session end`, each player gets a DM to rate the session 1–5 stars and optionally leave a comment. Ratings are anonymous. Hosts, co-hosts and administrators see the average, the spread and the comments with `/session feedback <id>`.
+
 ## Hidden Session Admins
 
 Run `/session adminrole <role>` (administrators only). Members with that role who click **Join** are added as hidden admins. They don't count toward the player limit or appear on the roster, but they still get the session DMs and the private thread. Hosts and administrators can see them with `/session hidden <id>`. Run `/session adminrole` with no role to turn hidden admins off; everyone then joins as a normal player.
@@ -50,6 +60,7 @@ The bot needs permission to:
 - Manage messages in session threads so non-attendees can be removed.
 - Send direct messages to attendees.
 - **Manage Server**, to create and edit the ping-guard AutoMod rule.
+- **Create Events** (and Manage Events), to create and update a Discord event for each session.
 - Give the Support Team role **View Channel** and **Send Messages in Threads** in the
   ticket parent channel.
 

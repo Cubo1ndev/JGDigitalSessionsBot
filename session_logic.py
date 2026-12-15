@@ -1,17 +1,85 @@
 import re
 from urllib.parse import quote
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 
-def build_session_datetime(year: int, month: int, day: int, hour: int, minute: int) -> datetime:
-    """Builds a UTC datetime from components. Raises ValueError if invalid or not in the future."""
+def build_session_datetime(
+    year: int, month: int, day: int, hour: int, minute: int, zone: tzinfo = timezone.utc
+) -> datetime:
+    """Builds a datetime in `zone` and returns it in UTC. Raises ValueError if invalid or not in the future."""
     try:
-        dt = datetime(year, month, day, hour, minute, tzinfo=timezone.utc)
+        local = datetime(year, month, day, hour, minute, tzinfo=zone)
     except ValueError:
         raise ValueError("That date/time doesn't exist. Check the year, month, day, hour, and minute.")
+    dt = local.astimezone(timezone.utc)
     if dt <= datetime.now(timezone.utc):
         raise ValueError("Date/time must be in the future.")
     return dt
+
+
+def resolve_timezone(name: str) -> ZoneInfo:
+    """Looks up a timezone such as 'Europe/Amsterdam' (any capitalisation). Raises ValueError if unknown."""
+    cleaned = name.strip().replace(" ", "_")
+    matches = [zone for zone in available_timezones() if zone.lower() == cleaned.lower()]
+    if not matches:
+        raise ValueError(
+            f"**{name}** isn't a timezone I know. Pick one from the list, like `Europe/Amsterdam` or `America/New_York`."
+        )
+    try:
+        return ZoneInfo(matches[0])
+    except ZoneInfoNotFoundError:
+        raise ValueError(f"**{name}** isn't a timezone I know.")
+
+
+def search_timezones(text: str, limit: int = 25) -> list[str]:
+    """Timezone names containing `text`, best matches (starting with it) first."""
+    needle = text.strip().lower().replace(" ", "_")
+    names = sorted(zone for zone in available_timezones() if "/" in zone or zone == "UTC")
+    if not needle:
+        return names[:limit]
+    starts = [zone for zone in names if zone.lower().startswith(needle) or zone.lower().split("/")[-1].startswith(needle)]
+    contains = [zone for zone in names if needle in zone.lower() and zone not in starts]
+    return (starts + contains)[:limit]
+
+
+CHECKIN_DAY_BEFORE = timedelta(hours=24)
+CHECKIN_HOURS_BEFORE = timedelta(hours=5)
+
+
+def checkin_due(seconds_until_start: float, day_sent: bool, hours_sent: bool) -> str | None:
+    """Which check-in to send now: 'hours' (5 hours before), 'day' (24 hours before) or None.
+
+    A session that is already inside the 5-hour window only gets the 5-hour check-in.
+    """
+    if seconds_until_start <= 0:
+        return None
+    if not hours_sent and seconds_until_start <= CHECKIN_HOURS_BEFORE.total_seconds():
+        return "hours"
+    if not day_sent and not hours_sent and seconds_until_start <= CHECKIN_DAY_BEFORE.total_seconds():
+        return "day"
+    return None
+
+
+def validate_team_edit(
+    current_teams: list[dict], members_per_position: dict[int, int], new_teams: list[tuple[str, int]]
+) -> None:
+    """Checks a team edit, where line N of the new list replaces team N. Raises ValueError if it would
+    drop a team that has players, or give a team fewer slots than it has players."""
+    if not new_teams:
+        raise ValueError("A session with teams needs at least one team.")
+    for team in current_teams:
+        position = team["position"]
+        taken = members_per_position.get(position, 0)
+        if position >= len(new_teams):
+            if taken:
+                raise ValueError(
+                    f"**{team['name']}** still has {taken} player(s), so it can't be removed. Kick or move them first."
+                )
+            continue
+        name, slots = new_teams[position]
+        if slots < taken:
+            raise ValueError(f"**{name}** already has {taken} player(s), so it needs at least {taken} slots.")
 
 
 def validate_max_players(value: int, current_count: int = 0) -> int:
@@ -39,8 +107,8 @@ def has_host_permission(
     return host_role_id in member_role_ids
 
 
-def can_manage_session(is_administrator: bool, is_original_host: bool) -> bool:
-    return is_administrator or is_original_host
+def can_manage_session(is_administrator: bool, is_original_host: bool, is_cohost: bool = False) -> bool:
+    return is_administrator or is_original_host or is_cohost
 
 
 def is_session_host(user_id: int, host_id: int) -> bool:
@@ -56,14 +124,14 @@ MAX_TEAM_NAME_LENGTH = 40
 MAX_TEAM_SLOTS = 500
 
 
-def parse_session_datetime(date_text: str, time_text: str) -> datetime:
-    """Parses 'YYYY-MM-DD' and 'HH:MM' (24-hour, UTC). Raises ValueError with a friendly message."""
+def parse_session_datetime(date_text: str, time_text: str, zone: tzinfo = timezone.utc) -> datetime:
+    """Parses 'YYYY-MM-DD' and 'HH:MM' (24-hour) in `zone`, returned in UTC. Raises ValueError with a friendly message."""
     try:
         year, month, day = (int(part) for part in date_text.strip().split("-"))
         hour, minute = (int(part) for part in time_text.strip().split(":"))
     except ValueError:
-        raise ValueError("Use the date format YYYY-MM-DD and the time format HH:MM (24-hour, UTC).")
-    return build_session_datetime(year, month, day, hour, minute)
+        raise ValueError("Use the date format YYYY-MM-DD and the time format HH:MM (24-hour).")
+    return build_session_datetime(year, month, day, hour, minute, zone)
 
 
 def parse_teams(text: str) -> list[tuple[str, int]]:
@@ -126,3 +194,14 @@ def build_join_url(server_code: str) -> str:
     """Roblox link that opens the game and queues the player for this server (launch data `s:<id>`)."""
     launch_data = quote(f"s:{server_code}", safe="")
     return f"https://www.roblox.com/games/start?placeId={ROBLOX_PLACE_ID}&launchData={launch_data}"
+
+
+def summarize_feedback(entries: list[dict]) -> tuple[float | None, dict[int, int]]:
+    """Average rating (None when there are no ratings) and how many of each star (1-5) were given."""
+    counts = {stars: 0 for stars in range(1, 6)}
+    for entry in entries:
+        if entry["rating"] in counts:
+            counts[entry["rating"]] += 1
+    total = sum(counts.values())
+    average = sum(stars * count for stars, count in counts.items()) / total if total else None
+    return average, counts

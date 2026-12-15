@@ -93,7 +93,8 @@ def test_team_picker_hides_full_and_current_teams():
         assert [o.label for o in picker.select.options] == ["Bus Driver"]
         assert "You're on **EMS**" in picker.status.content
         assert "Full: Police" in picker.status.content
-        assert not TeamPickerView(1, teams[:1], {7: 0}, user_id=9).has_choices
+        newcomer = TeamPickerView(1, teams[:1], {7: 0}, user_id=9)
+        assert [(o.label, o.value) for o in newcomer.select.options] == [("Police (waitlist)", "w0")]
 
     asyncio.run(run())
 

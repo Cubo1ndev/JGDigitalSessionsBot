@@ -306,3 +306,109 @@ def test_update_session_start_time_rearms_notifications(tmp_path):
         assert session["start_dm_sent"] == 0
 
     asyncio.run(run())
+
+
+async def _new_session(tmp_path, max_players=2):
+    database.set_path(str(tmp_path / "test.db"))
+    await database.init_db()
+    return await database.create_session(
+        guild_id=1, channel_id=2, host_id=3, company_name="Blue Bird",
+        max_players=max_players, start_time_utc=datetime.now(timezone.utc) + timedelta(days=1),
+    )
+
+
+def test_waitlist_promotes_in_order_when_spots_open(tmp_path):
+    async def run():
+        session_id = await _new_session(tmp_path, max_players=1)
+        await database.add_player(session_id, 10)
+        assert await database.add_to_waitlist(session_id, 20) is True
+        assert await database.add_to_waitlist(session_id, 20) is False
+        await database.add_to_waitlist(session_id, 30)
+
+        assert await database.promote_from_waitlist(session_id) == []
+        await database.remove_player(session_id, 10)
+        assert await database.promote_from_waitlist(session_id) == [{"user_id": 20, "team_position": None}]
+        assert await database.get_players(session_id) == [20]
+        assert [entry["user_id"] for entry in await database.get_waitlist(session_id)] == [30]
+
+        await database.update_session_max_players(session_id, 5)
+        assert [entry["user_id"] for entry in await database.promote_from_waitlist(session_id)] == [30]
+        assert await database.get_waitlist(session_id) == []
+
+    asyncio.run(run())
+
+
+def test_waitlist_with_teams_only_fills_the_team_waited_for(tmp_path):
+    async def run():
+        session_id = await _new_session(tmp_path, max_players=2)
+        await database.set_session_teams(session_id, [("Bus", 1), ("Police", 1)])
+        await database.join_team(session_id, 10, 0)
+        await database.join_team(session_id, 11, 1)
+        await database.add_to_waitlist(session_id, 20, team_position=0)
+        await database.add_to_waitlist(session_id, 21, team_position=1)
+
+        await database.remove_player(session_id, 11)
+        assert await database.promote_from_waitlist(session_id) == [{"user_id": 21, "team_position": 1}]
+        assert (await database.get_player_teams(session_id))[21] == 1
+        assert [entry["user_id"] for entry in await database.get_waitlist(session_id)] == [20]
+
+    asyncio.run(run())
+
+
+def test_cohosts_and_timezones_round_trip(tmp_path):
+    async def run():
+        session_id = await _new_session(tmp_path)
+        assert await database.add_cohost(session_id, 7) is True
+        assert await database.add_cohost(session_id, 7) is False
+        assert await database.get_cohosts(session_id) == [7]
+        assert await database.remove_cohost(session_id, 7) is True
+        assert await database.get_cohosts(session_id) == []
+
+        assert await database.get_user_timezone(5) is None
+        await database.set_user_timezone(5, "Europe/Amsterdam")
+        await database.set_user_timezone(5, "America/New_York")
+        assert await database.get_user_timezone(5) == "America/New_York"
+
+    asyncio.run(run())
+
+
+def test_checkins_are_tracked_and_reset_when_time_moves(tmp_path):
+    async def run():
+        session_id = await _new_session(tmp_path)
+        await database.add_player(session_id, 10)
+        await database.add_player(session_id, 11)
+        await database.add_player(session_id, 12, hidden=True)
+
+        assert await database.set_player_confirmed(session_id, 10) is True
+        assert await database.set_player_confirmed(session_id, 99) is False
+        assert await database.get_checkin_status(session_id) == {10: True, 11: False}
+
+        await database.mark_checkin_sent(session_id, "hours")
+        session = await database.get_session(session_id)
+        assert (session["checkin_day_sent"], session["checkin_hours_sent"]) == (1, 1)
+
+        await database.update_session_start_time(session_id, datetime.now(timezone.utc) + timedelta(days=2))
+        session = await database.get_session(session_id)
+        assert (session["checkin_day_sent"], session["checkin_hours_sent"]) == (0, 0)
+        assert await database.get_checkin_status(session_id) == {10: False, 11: False}
+
+    asyncio.run(run())
+
+
+def test_feedback_rating_and_comment(tmp_path):
+    async def run():
+        session_id = await _new_session(tmp_path)
+        assert await database.set_feedback_comment(session_id, 10, "Great") is False
+
+        await database.set_feedback_rating(session_id, 10, 4)
+        assert await database.set_feedback_comment(session_id, 10, "Great") is True
+        await database.set_feedback_rating(session_id, 10, 5)
+        assert await database.get_feedback_entry(session_id, 10) == {"rating": 5, "comment": "Great"}
+
+        await database.set_feedback_rating(session_id, 11, 2)
+        assert await database.get_feedback(session_id) == [
+            {"rating": 5, "comment": "Great"},
+            {"rating": 2, "comment": None},
+        ]
+
+    asyncio.run(run())

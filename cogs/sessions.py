@@ -3,7 +3,8 @@ import logging
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
+from zoneinfo import ZoneInfo
 
 import database
 from checks import require_host_role
@@ -18,6 +19,11 @@ from session_logic import (
     is_session_host,
     normalize_server_code,
     build_join_url,
+    checkin_due,
+    resolve_timezone,
+    search_timezones,
+    validate_team_edit,
+    summarize_feedback,
 )
 
 GREEN = discord.Color.green()
@@ -87,6 +93,7 @@ def build_session_sections(
     player_ids: list[int] | None = None,
     teams: list[dict] | None = None,
     player_teams: dict[int, int | None] | None = None,
+    waitlist_count: int = 0,
 ) -> tuple[str, str, str, str]:
     if player_ids is None:
         player_ids = []
@@ -108,6 +115,8 @@ def build_session_sections(
         f"Players ({len(player_ids)}/{session['max_players']})\n"
         f"{build_player_list(player_ids, teams, player_teams)}"
     )
+    if waitlist_count and status == "pending":
+        players += f"\n-# Waitlist: {waitlist_count}"
 
     if session.get("logo_url"):
         description += f"\n\nLogo: {session['logo_url']}"
@@ -119,15 +128,17 @@ def build_session_content(
     player_ids: list[int] | None = None,
     teams: list[dict] | None = None,
     player_teams: dict[int, int | None] | None = None,
+    waitlist_count: int = 0,
 ) -> str:
-    return "\n\n".join(build_session_sections(session, player_ids, teams, player_teams))
+    return "\n\n".join(build_session_sections(session, player_ids, teams, player_teams, waitlist_count))
 
 
-async def load_roster(session_id: int) -> tuple[list[int], list[dict], dict[int, int | None]]:
-    """Returns (player ids in join order, the session's teams, user id -> team position)."""
+async def load_roster(session_id: int) -> tuple[list[int], list[dict], dict[int, int | None], int]:
+    """Returns (player ids in join order, the session's teams, user id -> team position, waitlist size)."""
     player_teams = await database.get_player_teams(session_id)
     teams = await database.get_session_teams(session_id)
-    return list(player_teams), teams, player_teams
+    waitlist = await database.get_waitlist(session_id)
+    return list(player_teams), teams, player_teams, len(waitlist)
 
 
 async def sync_session_thread_member(
@@ -158,6 +169,16 @@ async def sync_session_thread_member(
         )
 
 
+async def user_can_manage(user: discord.abc.User, session: dict) -> bool:
+    """The session's host, its co-hosts and server administrators can manage it."""
+    permissions = getattr(user, "guild_permissions", None)
+    return can_manage_session(
+        is_administrator=bool(permissions and permissions.administrator),
+        is_original_host=is_session_host(user.id, int(session["host_id"])),
+        is_cohost=user.id in await database.get_cohosts(session["id"]),
+    )
+
+
 async def get_host_settings_session(
     interaction: discord.Interaction, session_id: int
 ) -> dict | None:
@@ -165,12 +186,32 @@ async def get_host_settings_session(
     if session is None:
         await interaction.response.send_message("Session not found.", ephemeral=True)
         return None
-    if not is_session_host(interaction.user.id, int(session["host_id"])):
+    if not await user_can_manage(interaction.user, session):
         await interaction.response.send_message(
-            "Only the session host can access these settings.", ephemeral=True
+            "Only the session host, a co-host or an administrator can access these settings.", ephemeral=True
         )
         return None
     return session
+
+
+async def get_user_zone(user_id: int) -> tuple[tzinfo, str]:
+    """The user's saved timezone (from /session timezone), or UTC."""
+    name = await database.get_user_timezone(user_id)
+    if name:
+        try:
+            return ZoneInfo(name), name
+        except Exception:
+            logger.warning("Stored timezone %r for user %s is invalid", name, user_id)
+    return timezone.utc, "UTC"
+
+
+def time_inputs_text(zone: tzinfo, zone_name: str) -> tuple[str, str]:
+    """Label and hint for a time input in the host's timezone."""
+    now_local = datetime.now(timezone.utc).astimezone(zone)
+    hint = f"Format: HH:MM. It's {now_local:%H:%M} there right now."
+    if zone_name == "UTC":
+        hint += " Use /session timezone to type your own time."
+    return f"Time ({zone_name}, 24-hour)"[:45], hint[:100]
 
 
 def build_join_button(session: dict) -> discord.ui.Button | None:
@@ -272,34 +313,108 @@ class EditServerModal(discord.ui.Modal, title="Change Server"):
         new_server = self.server_name.value.strip()
         await database.update_session_server_name(self.session_id, new_server or None)
         await database.update_session_server_code(self.session_id, new_code or None)
-        updated_session = await database.get_session(self.session_id)
-
-        cog = self.bot.get_cog("session")
-        if cog:
-            status = updated_session["status"]
-            view = SessionView(self.session_id) if status == "pending" else None
-            await cog._update_message(updated_session, status, view)
-
         await interaction.response.send_message(
             f"✅ Server updated for session #{self.session_id}: "
             f"{new_server or 'no name'}, ID {('#' + new_code) if new_code else 'none (no join link)'}.",
             ephemeral=True,
         )
+        cog = self.bot.get_cog("session")
+        if cog:
+            await cog._refresh_post(self.session_id, sync_event=True)
 
 
-class EditTimeModal(discord.ui.Modal, title="Change Start Time (UTC)"):
+class EditDetailsModal(discord.ui.Modal, title="Edit Details"):
     def __init__(self, session: dict, bot: commands.Bot) -> None:
         super().__init__()
         self.session_id = session["id"]
         self.bot = bot
-        current = datetime.fromisoformat(session["start_time_utc"])
-        now = datetime.now(timezone.utc)
+        self.company_name = discord.ui.TextInput(max_length=100, default=session["company_name"])
+        self.description = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph, max_length=1000,
+            default=session.get("description") or None,
+        )
+        self.host_name = discord.ui.TextInput(
+            required=False, max_length=48, default=session.get("host_name") or None,
+        )
+        self.add_item(labeled("Company name", self.company_name, "What players search for in-game"))
+        self.add_item(labeled("Description", self.description))
+        self.add_item(labeled("Hosted by", self.host_name, "Name shown under the title"))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        session = await get_host_settings_session(interaction, self.session_id)
+        if session is None:
+            return
+        await database.update_session_details(
+            self.session_id,
+            self.company_name.value.strip(),
+            self.description.value.strip(),
+            self.host_name.value.strip() or session.get("host_name"),
+        )
+        await interaction.response.send_message(
+            f"✅ Details updated for session #{self.session_id}.", ephemeral=True
+        )
+        cog = self.bot.get_cog("session")
+        if cog:
+            await cog._refresh_post(self.session_id, sync_event=True)
+
+
+class EditTeamsModal(discord.ui.Modal, title="Edit Teams"):
+    def __init__(self, session: dict, teams: list[dict], bot: commands.Bot) -> None:
+        super().__init__()
+        self.session_id = session["id"]
+        self.bot = bot
+        self.teams = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph, max_length=600,
+            default="\n".join(f"{team['name']}: {team['slots']}" for team in teams),
+        )
+        self.add_item(labeled(
+            "Teams", self.teams,
+            "One per line as Name: slots. Line 1 is team 1, so edit a line to rename that team.",
+        ))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        session = await get_host_settings_session(interaction, self.session_id)
+        if session is None:
+            return
+        if session["status"] != "pending":
+            await interaction.response.send_message("Teams can only be changed before the session starts.", ephemeral=True)
+            return
+        try:
+            new_teams = parse_teams(self.teams.value)
+            validate_team_edit(
+                await database.get_session_teams(self.session_id),
+                await database.count_team_players(self.session_id),
+                new_teams,
+            )
+        except ValueError as error:
+            await interaction.response.send_message(f"⚠️ {error}", ephemeral=True)
+            return
+
+        await database.set_session_teams(self.session_id, new_teams)
+        await database.update_session_max_players(self.session_id, sum(slots for _, slots in new_teams))
+        await database.remove_waitlist_for_missing_teams(self.session_id, len(new_teams))
+        summary = ", ".join(f"{name} ({slots})" for name, slots in new_teams)
+        await interaction.response.send_message(
+            f"✅ Teams updated for session #{self.session_id}: {summary}.", ephemeral=True
+        )
+        cog = self.bot.get_cog("session")
+        if cog:
+            await cog._fill_from_waitlist(session)
+            await cog._refresh_post(self.session_id)
+
+
+class EditTimeModal(discord.ui.Modal, title="Change Start Time"):
+    def __init__(self, session: dict, bot: commands.Bot, zone: tzinfo, zone_name: str) -> None:
+        super().__init__()
+        self.session_id = session["id"]
+        self.bot = bot
+        self.zone = zone
+        current = datetime.fromisoformat(session["start_time_utc"]).astimezone(zone)
         self.date = discord.ui.TextInput(max_length=10, default=f"{current:%Y-%m-%d}", placeholder="YYYY-MM-DD")
         self.time = discord.ui.TextInput(max_length=5, default=f"{current:%H:%M}", placeholder="18:30")
+        label, hint = time_inputs_text(zone, zone_name)
         self.add_item(labeled("Date", self.date, "Format: YYYY-MM-DD"))
-        self.add_item(labeled(
-            "Time (UTC, 24-hour)", self.time, f"Format: HH:MM. It's {now:%H:%M} UTC right now."
-        ))
+        self.add_item(labeled(label, self.time, hint))
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         session = await get_host_settings_session(interaction, self.session_id)
@@ -311,22 +426,20 @@ class EditTimeModal(discord.ui.Modal, title="Change Start Time (UTC)"):
             )
             return
         try:
-            new_start = parse_session_datetime(self.date.value, self.time.value)
+            new_start = parse_session_datetime(self.date.value, self.time.value, self.zone)
         except ValueError as error:
             await interaction.response.send_message(f"⚠️ {error}", ephemeral=True)
             return
 
         await database.update_session_start_time(self.session_id, new_start)
-        updated_session = await database.get_session(self.session_id)
-        cog = self.bot.get_cog("session")
-        if cog:
-            await cog._update_message(updated_session, "pending", SessionView(self.session_id))
-
         timestamp = int(new_start.timestamp())
         await interaction.response.send_message(
             f"✅ Session #{self.session_id} now starts <t:{timestamp}:F> (<t:{timestamp}:R>).",
             ephemeral=True,
         )
+        cog = self.bot.get_cog("session")
+        if cog:
+            await cog._refresh_post(self.session_id, sync_event=True)
 
 
 class EditLimitModal(discord.ui.Modal, title="Change Player Limit"):
@@ -356,18 +469,14 @@ class EditLimitModal(discord.ui.Modal, title="Change Player Limit"):
             return
 
         await database.update_session_max_players(self.session_id, val)
-        updated_session = await database.get_session(self.session_id)
-
-        cog = self.bot.get_cog("session")
-        if cog:
-            status = updated_session["status"]
-            view = SessionView(self.session_id) if status == "pending" else None
-            await cog._update_message(updated_session, status, view)
-
         await interaction.response.send_message(
             f"✅ Player limit updated to **{val}** for session #{self.session_id}.",
             ephemeral=True,
         )
+        cog = self.bot.get_cog("session")
+        if cog:
+            await cog._fill_from_waitlist(session)
+            await cog._refresh_post(self.session_id)
 
 
 class HostSettingsControlView(discord.ui.LayoutView):
@@ -377,11 +486,15 @@ class HostSettingsControlView(discord.ui.LayoutView):
         bot: commands.Bot,
         session: dict,
         teams: list[dict] | None = None,
+        cohost_ids: list[int] | None = None,
+        waitlist_count: int = 0,
     ) -> None:
         super().__init__(timeout=180)
         self.session_id = session_id
         self.bot = bot
         self.teams = teams or []
+        self.cohost_ids = cohost_ids or []
+        self.waitlist_count = waitlist_count
         self.summary = discord.ui.TextDisplay(self._summary_text(session))
         limit_values = [1, 2, 4, 5, 8, 10, 12, 15, 20, 25, 30, 40, 50, 75, 100]
         if session["max_players"] not in limit_values:
@@ -398,33 +511,26 @@ class HostSettingsControlView(discord.ui.LayoutView):
         self.limit_select.callback = self._limit_selected
         self.limit_row = discord.ui.ActionRow(self.limit_select)
 
-        self.controls = discord.ui.ActionRow()
-        self.server_button = discord.ui.Button(
-            label="Change Server", emoji="🌐", style=discord.ButtonStyle.grey,
-            custom_id=f"session_server:{session_id}",
-        )
-        self.time_button = discord.ui.Button(
-            label="Change Time", emoji="🕒", style=discord.ButtonStyle.grey,
-            custom_id=f"session_time:{session_id}",
-        )
-        self.custom_limit_button = discord.ui.Button(
-            label="Custom Limit", emoji="✏️", style=discord.ButtonStyle.grey,
-            custom_id=f"session_custom_limit:{session_id}",
-        )
+        pending = session["status"] == "pending"
+        edit_row = discord.ui.ActionRow()
+        for label, emoji, callback, show in (
+            ("Edit Details", "📝", self._edit_details, True),
+            ("Change Time", "🕒", self._change_time, pending),
+            ("Change Server", "🌐", self._change_server, True),
+            ("Edit Teams", "👥", self._edit_teams, pending and bool(self.teams)),
+            ("Custom Limit", "✏️", self._change_limit, not self.teams),
+        ):
+            if not show:
+                continue
+            button = discord.ui.Button(label=label, emoji=emoji, style=discord.ButtonStyle.grey)
+            button.callback = callback
+            edit_row.add_item(button)
+
         self.cancel_button = discord.ui.Button(
             label="Cancel Session", style=discord.ButtonStyle.red,
             custom_id=f"session_cancel:{session_id}",
         )
-        self.server_button.callback = self._change_server
-        self.time_button.callback = self._change_time
-        self.custom_limit_button.callback = self._change_limit
         self.cancel_button.callback = self._cancel_session
-        self.controls.add_item(self.server_button)
-        if session["status"] == "pending":
-            self.controls.add_item(self.time_button)
-        if not self.teams:
-            self.controls.add_item(self.custom_limit_button)
-        self.controls.add_item(self.cancel_button)
 
         children: list[discord.ui.Item] = [
             self.summary,
@@ -436,7 +542,12 @@ class HostSettingsControlView(discord.ui.LayoutView):
                 self.limit_row,
                 discord.ui.Separator(spacing=discord.SeparatorSpacing.large),
             ])
-        children.append(self.controls)
+        children.append(edit_row)
+        if pending:
+            children.append(discord.ui.ActionRow(self.cancel_button))
+        children.append(discord.ui.TextDisplay(
+            f"-# Co-hosts: `/session cohost add {session_id} <user>`"
+        ))
         self.add_item(discord.ui.Container(*children))
 
     def _summary_text(self, session: dict) -> str:
@@ -447,30 +558,45 @@ class HostSettingsControlView(discord.ui.LayoutView):
             f"Starts: <t:{int(datetime.fromisoformat(session['start_time_utc']).timestamp())}:F>\n"
             f"Server: {session.get('server_name') or 'Not specified'}\n"
             f"Server ID: {('#' + session['server_code']) if session.get('server_code') else 'Not set (no join link)'}\n"
+            f"Co-hosts: {format_mentions(self.cohost_ids) if self.cohost_ids else 'None'}\n"
         )
+        if self.waitlist_count:
+            text += f"Waitlist: {self.waitlist_count}\n"
         if self.teams:
             team_list = ", ".join(f"{team['name']} ({team['slots']})" for team in self.teams)
             return text + f"Teams: {team_list}\n-# Total players: {session['max_players']}"
         return text + f"Current player limit: {session['max_players']}"
 
+    async def _edit_details(self, interaction: discord.Interaction) -> None:
+        session = await get_host_settings_session(interaction, self.session_id)
+        if session is None:
+            return
+        await interaction.response.send_modal(EditDetailsModal(session, self.bot))
+
+    async def _edit_teams(self, interaction: discord.Interaction) -> None:
+        session = await get_host_settings_session(interaction, self.session_id)
+        if session is None:
+            return
+        teams = await database.get_session_teams(self.session_id)
+        await interaction.response.send_modal(EditTeamsModal(session, teams, self.bot))
+
     async def _change_server(self, interaction: discord.Interaction) -> None:
         session = await get_host_settings_session(interaction, self.session_id)
         if session is None:
             return
-        modal = EditServerModal(session, self.bot)
-        await interaction.response.send_modal(modal)
+        await interaction.response.send_modal(EditServerModal(session, self.bot))
 
     async def _change_time(self, interaction: discord.Interaction) -> None:
         session = await get_host_settings_session(interaction, self.session_id)
         if session is None:
             return
-        await interaction.response.send_modal(EditTimeModal(session, self.bot))
+        zone, zone_name = await get_user_zone(interaction.user.id)
+        await interaction.response.send_modal(EditTimeModal(session, self.bot, zone, zone_name))
 
     async def _change_limit(self, interaction: discord.Interaction) -> None:
         if await get_host_settings_session(interaction, self.session_id) is None:
             return
-        modal = EditLimitModal(self.session_id, self.bot)
-        await interaction.response.send_modal(modal)
+        await interaction.response.send_modal(EditLimitModal(self.session_id, self.bot))
 
     async def _limit_selected(self, interaction: discord.Interaction) -> None:
         session = await get_host_settings_session(interaction, self.session_id)
@@ -486,15 +612,16 @@ class HostSettingsControlView(discord.ui.LayoutView):
             return
         await database.update_session_max_players(self.session_id, value)
         updated_session = await database.get_session(self.session_id)
-        cog = self.bot.get_cog("session")
-        if cog:
-            await cog._update_message(updated_session, updated_session["status"], SessionView(self.session_id))
         self.summary.content = self._summary_text(updated_session)
         await interaction.response.edit_message(view=self)
         await interaction.followup.send(
             f"Player limit updated to **{value}** for session #{self.session_id}.",
             ephemeral=True,
         )
+        cog = self.bot.get_cog("session")
+        if cog:
+            await cog._fill_from_waitlist(updated_session)
+            await cog._refresh_post(self.session_id)
 
     async def _cancel_session(self, interaction: discord.Interaction) -> None:
         session = await get_host_settings_session(interaction, self.session_id)
@@ -540,6 +667,7 @@ class TeamPickerView(discord.ui.LayoutView):
         self.session_id = session_id
         self.teams = {team["position"]: team for team in teams}
         current = player_teams.get(user_id)
+        already_joined = user_id in player_teams
         options = []
         full_names = []
         for team in teams:
@@ -547,7 +675,14 @@ class TeamPickerView(discord.ui.LayoutView):
             if team["position"] == current:
                 continue
             if taken >= team["slots"]:
-                full_names.append(team["name"])
+                if already_joined:
+                    full_names.append(team["name"])
+                else:
+                    options.append(discord.SelectOption(
+                        label=f"{team['name']} (waitlist)"[:100],
+                        value=f"w{team['position']}",
+                        description=f"Full ({taken}/{team['slots']}). Get the next spot that opens.",
+                    ))
                 continue
             options.append(discord.SelectOption(
                 label=team["name"],
@@ -571,13 +706,35 @@ class TeamPickerView(discord.ui.LayoutView):
         self.add_item(discord.ui.Container(*children))
 
     async def _team_selected(self, interaction: discord.Interaction) -> None:
-        position = int(self.select.values[0])
+        value = self.select.values[0]
+        wants_waitlist = value.startswith("w")
+        position = int(value.removeprefix("w"))
         team_name = self.teams[position]["name"]
         session = await database.get_session(self.session_id)
         if session is None or session["status"] != "pending":
             await interaction.response.edit_message(
                 view=build_notice_view("This session is no longer open.")
             )
+            return
+        cog = interaction.client.get_cog("session")
+        if wants_waitlist:
+            if interaction.user.id in await database.get_players(self.session_id):
+                await interaction.response.edit_message(view=build_notice_view("You're already in this session."))
+                return
+            await database.add_to_waitlist(self.session_id, interaction.user.id, position)
+            waitlist = await database.get_waitlist(self.session_id)
+            ahead = [entry for entry in waitlist if entry["team_position"] == position]
+            spot = next(
+                (index for index, entry in enumerate(ahead, 1) if entry["user_id"] == interaction.user.id), len(ahead)
+            )
+            await interaction.response.edit_message(view=build_notice_view(
+                f"📝 You're **#{spot}** on the waitlist for **{team_name}**. "
+                "I'll DM you as soon as a spot opens, so keep your DMs open.\n"
+                "-# Press Leave on the session post to drop off the waitlist."
+            ))
+            if cog:
+                await cog._fill_from_waitlist(session)
+                await cog._refresh_post(self.session_id)
             return
         result = await database.join_team(self.session_id, interaction.user.id, position)
         notices = {
@@ -590,10 +747,10 @@ class TeamPickerView(discord.ui.LayoutView):
         await interaction.response.edit_message(view=build_notice_view(notices[result]))
         if result == "joined":
             await sync_session_thread_member(interaction.client, session, interaction.user, add=True)
-        if result in {"joined", "switched"}:
-            cog = interaction.client.get_cog("session")
-            if cog:
-                await cog._update_message(session, "pending", SessionView(self.session_id))
+        if result in {"joined", "switched"} and cog:
+            if result == "switched":
+                await cog._fill_from_waitlist(session)
+            await cog._refresh_post(self.session_id)
 
     async def on_error(
         self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item
@@ -652,9 +809,10 @@ class SessionView(discord.ui.LayoutView):
         player_ids: list[int] | None = None,
         teams: list[dict] | None = None,
         player_teams: dict[int, int | None] | None = None,
+        waitlist_count: int = 0,
     ) -> None:
         header, description, schedule, players = build_session_sections(
-            session, player_ids, teams, player_teams
+            session, player_ids, teams, player_teams, waitlist_count
         )
         self.header.content = header
         self.description.content = description
@@ -686,22 +844,41 @@ class SessionView(discord.ui.LayoutView):
                 ephemeral=True,
             )
             return
-        player_ids, teams, player_teams = await load_roster(self.session_id)
+        waitlist = await database.get_waitlist(self.session_id)
+        spot = next(
+            (index for index, entry in enumerate(waitlist, 1) if entry["user_id"] == interaction.user.id), None
+        )
+        if spot is not None:
+            await interaction.response.send_message(
+                f"You're **#{spot}** on the waitlist. I'll DM you as soon as a spot opens.\n"
+                "-# Press Leave to drop off the waitlist.",
+                ephemeral=True,
+            )
+            return
+        player_ids, teams, player_teams, _ = await load_roster(self.session_id)
         if teams:
             picker = TeamPickerView(self.session_id, teams, player_teams, interaction.user.id)
             if not picker.has_choices:
-                message = (
-                    "You already joined, and every other team is full."
-                    if interaction.user.id in player_teams
-                    else "Every team in this session is full."
+                await interaction.response.send_message(
+                    "You already joined, and every other team is full.", ephemeral=True
                 )
-                await interaction.response.send_message(message, ephemeral=True)
                 return
             await interaction.response.send_message(view=picker, ephemeral=True)
             return
-        count = len(player_ids)
-        if not has_room(count, session["max_players"]):
-            await interaction.response.send_message("This session is full.", ephemeral=True)
+        if interaction.user.id in player_ids:
+            await interaction.response.send_message("You already joined this session.", ephemeral=True)
+            return
+        if not has_room(len(player_ids), session["max_players"]):
+            await database.add_to_waitlist(self.session_id, interaction.user.id)
+            await interaction.response.send_message(
+                f"📝 This session is full, so you're **#{len(waitlist) + 1}** on the waitlist. "
+                "I'll DM you as soon as a spot opens, so keep your DMs open.\n"
+                "-# Press Leave to drop off the waitlist.",
+                ephemeral=True,
+            )
+            cog = interaction.client.get_cog("session")
+            if cog:
+                await cog._refresh_post(self.session_id)
             return
         added = await database.add_player(self.session_id, interaction.user.id)
         if not added:
@@ -722,9 +899,17 @@ class SessionView(discord.ui.LayoutView):
             return
         removed = await database.remove_player(self.session_id, interaction.user.id)
         if not removed:
+            if await database.remove_from_waitlist(self.session_id, interaction.user.id):
+                self.set_session_content(session, *await load_roster(self.session_id))
+                await interaction.response.edit_message(view=self, attachments=[], allowed_mentions=NO_MENTIONS)
+                await interaction.followup.send("You left the waitlist.", ephemeral=True)
+                return
             await interaction.response.send_message("You hadn't joined this session.", ephemeral=True)
             return
         await sync_session_thread_member(interaction.client, session, interaction.user, add=False)
+        cog = interaction.client.get_cog("session")
+        if cog:
+            await cog._fill_from_waitlist(session)
         self.set_session_content(session, *await load_roster(self.session_id))
         await interaction.response.edit_message(
             view=self,
@@ -829,30 +1014,29 @@ class SetupDetailsModal(discord.ui.Modal, title="Session Details"):
         await self.panel.refresh(interaction)
 
 
-class SetupTimeModal(discord.ui.Modal, title="Start Time (UTC)"):
+class SetupTimeModal(discord.ui.Modal, title="Start Time"):
     def __init__(self, panel: "SessionSetupView") -> None:
         super().__init__()
         self.panel = panel
         draft = panel.draft
-        now = datetime.now(timezone.utc)
+        now_local = datetime.now(timezone.utc).astimezone(panel.zone)
         self.date = discord.ui.TextInput(
             max_length=10, default=draft.date_text or None,
-            placeholder=(now + timedelta(days=1)).strftime("%Y-%m-%d"),
+            placeholder=(now_local + timedelta(days=1)).strftime("%Y-%m-%d"),
         )
         self.time = discord.ui.TextInput(
             max_length=5, default=draft.time_text or None, placeholder="18:30",
         )
+        label, hint = time_inputs_text(panel.zone, panel.zone_name)
         self.add_item(labeled("Date", self.date, "Format: YYYY-MM-DD"))
-        self.add_item(labeled(
-            "Time (UTC, 24-hour)", self.time, f"Format: HH:MM. It's {now:%H:%M} UTC right now."
-        ))
+        self.add_item(labeled(label, self.time, hint))
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         draft = self.panel.draft
         draft.date_text = self.date.value.strip()
         draft.time_text = self.time.value.strip()
         try:
-            draft.start_dt = parse_session_datetime(draft.date_text, draft.time_text)
+            draft.start_dt = parse_session_datetime(draft.date_text, draft.time_text, self.panel.zone)
         except ValueError as error:
             draft.start_dt = None
             await self.panel.refresh(interaction, error=str(error))
@@ -926,6 +1110,8 @@ class SessionSetupView(discord.ui.LayoutView):
         self.cog = cog
         self.host_id = host.id
         self.draft = SessionDraft(getattr(host, "display_name", host.name))
+        self.zone: tzinfo = timezone.utc
+        self.zone_name = "UTC"
         self.posted = False
         self.render()
 
@@ -999,6 +1185,7 @@ class SessionSetupView(discord.ui.LayoutView):
 
     def _opener(self, modal_class: type[discord.ui.Modal]):
         async def open_modal(interaction: discord.Interaction) -> None:
+            self.zone, self.zone_name = await get_user_zone(interaction.user.id)
             await interaction.response.send_modal(modal_class(self))
         return open_modal
 
@@ -1044,10 +1231,14 @@ class SessionSetupView(discord.ui.LayoutView):
         view.set_session_content(session, [], await database.get_session_teams(session_id), {})
         message = await interaction.channel.send(view=view, allowed_mentions=NO_MENTIONS)
         await database.set_session_message(session_id, message.id)
-        await interaction.edit_original_response(view=build_notice_view(
+        event_made = await self.cog._create_event({**session, "message_id": str(message.id)}, message.jump_url)
+        notice = (
             f"✅ Session **#{session_id}** posted. "
             f"Use `/session settings {session_id}` to manage it."
-        ))
+        )
+        if not event_made:
+            notice += "\n-# I couldn't create a Discord event for it. I need the Create Events permission."
+        await interaction.edit_original_response(view=build_notice_view(notice))
 
     async def on_error(
         self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item
@@ -1057,6 +1248,247 @@ class SessionSetupView(discord.ui.LayoutView):
             await interaction.response.send_message(
                 "Something went wrong with the setup panel. Please try again.", ephemeral=True
             )
+
+
+EVENT_LENGTH = timedelta(hours=2)
+
+
+def build_event_fields(session: dict) -> dict:
+    """Name, times, location and description for the session's Discord scheduled event."""
+    start = datetime.fromisoformat(session["start_time_utc"])
+    location = session.get("server_name") or "Roblox"
+    if session.get("server_code"):
+        location += f" · Server #{session['server_code']}"
+    description = (session.get("description") or "").strip()[:700]
+    if session.get("host_name"):
+        description += f"\n\nHosted by {session['host_name']}"
+    description += f"\nSession ID: {session['id']}. Press Join on the session post to take a spot."
+    if session.get("message_id"):
+        description += (
+            f"\nhttps://discord.com/channels/{session['guild_id']}/{session['channel_id']}/{session['message_id']}"
+        )
+    return {
+        "name": session["company_name"][:100],
+        "description": description.strip()[:1000],
+        "start_time": start,
+        "end_time": start + EVENT_LENGTH,
+        "location": location[:100],
+    }
+
+
+class CheckInButton(
+    discord.ui.DynamicItem[discord.ui.Button], template=r"session_checkin:(?P<session_id>\d+):(?P<choice>yes|no)"
+):
+    """'I'm coming' / 'Can't make it' in a check-in DM. Works after restarts because the session id is in the custom id."""
+
+    def __init__(self, session_id: int, choice: str) -> None:
+        coming = choice == "yes"
+        super().__init__(discord.ui.Button(
+            label="I'm coming" if coming else "Can't make it",
+            emoji="✅" if coming else "❌",
+            style=discord.ButtonStyle.green if coming else discord.ButtonStyle.grey,
+            custom_id=f"session_checkin:{session_id}:{choice}",
+        ))
+        self.session_id = session_id
+        self.choice = choice
+
+    @classmethod
+    async def from_custom_id(
+        cls, interaction: discord.Interaction, item: discord.ui.Button, match
+    ) -> "CheckInButton":
+        return cls(int(match["session_id"]), match["choice"])
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        session = await database.get_session(self.session_id)
+        if session is None or session["status"] != "pending":
+            await interaction.response.edit_message(
+                view=build_notice_view("This session has already started or was cancelled.")
+            )
+            return
+        start = int(datetime.fromisoformat(session["start_time_utc"]).timestamp())
+        if self.choice == "yes":
+            if await database.set_player_confirmed(self.session_id, interaction.user.id):
+                text = f"✅ Thanks! You're confirmed for **{session['company_name']}**, starting <t:{start}:F>."
+            else:
+                text = "You're no longer in this session. Press Join on the session post to get back in."
+            await interaction.response.edit_message(view=build_notice_view(text))
+            return
+
+        if not await database.remove_player(self.session_id, interaction.user.id):
+            await interaction.response.edit_message(view=build_notice_view("You're no longer in this session."))
+            return
+        await interaction.response.edit_message(view=build_notice_view(
+            f"👋 No problem. Your spot in **{session['company_name']}** is now free for someone else.\n"
+            "-# If your plans change, press Join on the session post to get back in."
+        ))
+        await sync_session_thread_member(interaction.client, session, interaction.user, add=False)
+        cog = interaction.client.get_cog("session")
+        if cog:
+            await cog._fill_from_waitlist(session)
+            await cog._refresh_post(self.session_id)
+
+
+def build_checkin_view(session: dict, which: str) -> discord.ui.LayoutView:
+    start = int(datetime.fromisoformat(session["start_time_utc"]).timestamp())
+    title = "Are you still coming?" if which == "day" else "Last check-in"
+    text = (
+        f"**{session['company_name']}** starts <t:{start}:F> (<t:{start}:R>).\n\n"
+        "Let the host know if you're still coming. If you can't make it, your spot goes to "
+        "the next person on the waitlist."
+    )
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.Container(
+        discord.ui.TextDisplay(f"# {title}"),
+        discord.ui.Separator(spacing=discord.SeparatorSpacing.large),
+        discord.ui.TextDisplay(text),
+        discord.ui.ActionRow(CheckInButton(session["id"], "yes"), CheckInButton(session["id"], "no")),
+    ))
+    return view
+
+
+async def check_feedback_allowed(interaction: discord.Interaction, session_id: int) -> dict | None:
+    """The ended session the user may rate, or None after telling them why not."""
+    session = await database.get_session(session_id)
+    if session is None or session["status"] != "ended":
+        await interaction.response.send_message("Feedback for this session isn't open.", ephemeral=True)
+        return None
+    if interaction.user.id not in await database.get_players(session_id):
+        await interaction.response.send_message("Only players from this session can rate it.", ephemeral=True)
+        return None
+    return session
+
+
+class FeedbackRatingButton(
+    discord.ui.DynamicItem[discord.ui.Button], template=r"session_feedback:(?P<session_id>\d+):(?P<rating>[1-5])"
+):
+    def __init__(self, session_id: int, rating: int, selected: bool = False) -> None:
+        super().__init__(discord.ui.Button(
+            label=str(rating),
+            emoji="⭐",
+            style=discord.ButtonStyle.blurple if selected else discord.ButtonStyle.grey,
+            custom_id=f"session_feedback:{session_id}:{rating}",
+        ))
+        self.session_id = session_id
+        self.rating = rating
+
+    @classmethod
+    async def from_custom_id(
+        cls, interaction: discord.Interaction, item: discord.ui.Button, match
+    ) -> "FeedbackRatingButton":
+        return cls(int(match["session_id"]), int(match["rating"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        session = await check_feedback_allowed(interaction, self.session_id)
+        if session is None:
+            return
+        await database.set_feedback_rating(self.session_id, interaction.user.id, self.rating)
+        entry = await database.get_feedback_entry(self.session_id, interaction.user.id)
+        await interaction.response.edit_message(view=build_feedback_view(session, entry))
+
+
+class FeedbackCommentButton(
+    discord.ui.DynamicItem[discord.ui.Button], template=r"session_feedback_comment:(?P<session_id>\d+)"
+):
+    def __init__(self, session_id: int, has_comment: bool = False) -> None:
+        super().__init__(discord.ui.Button(
+            label="Edit comment" if has_comment else "Add a comment",
+            emoji="💬",
+            style=discord.ButtonStyle.grey,
+            custom_id=f"session_feedback_comment:{session_id}",
+        ))
+        self.session_id = session_id
+
+    @classmethod
+    async def from_custom_id(
+        cls, interaction: discord.Interaction, item: discord.ui.Button, match
+    ) -> "FeedbackCommentButton":
+        return cls(int(match["session_id"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        session = await check_feedback_allowed(interaction, self.session_id)
+        if session is None:
+            return
+        entry = await database.get_feedback_entry(self.session_id, interaction.user.id)
+        if entry is None:
+            await interaction.response.send_message("Pick a star rating first.", ephemeral=True)
+            return
+        await interaction.response.send_modal(FeedbackCommentModal(session, entry.get("comment")))
+
+
+class FeedbackCommentModal(discord.ui.Modal, title="Session Feedback"):
+    def __init__(self, session: dict, existing: str | None) -> None:
+        super().__init__()
+        self.session = session
+        self.comment = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph, required=False, max_length=500, default=existing or None,
+            placeholder="What went well, and what could be better next time?",
+        )
+        self.add_item(labeled("Comment", self.comment, "The host sees this without your name. Leave empty to remove it."))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        session_id = self.session["id"]
+        if await check_feedback_allowed(interaction, session_id) is None:
+            return
+        await database.set_feedback_comment(session_id, interaction.user.id, self.comment.value.strip() or None)
+        entry = await database.get_feedback_entry(session_id, interaction.user.id)
+        await interaction.response.edit_message(view=build_feedback_view(self.session, entry))
+
+
+def build_feedback_view(session: dict, entry: dict | None = None) -> discord.ui.LayoutView:
+    """The end-of-session DM: thanks, 1-5 star buttons, and a comment button once rated."""
+    if entry is None:
+        title = "Session Complete"
+        text = (
+            f"Thanks for joining the **{session['company_name']}** session. How was it?\n"
+            "-# Your rating is anonymous. The host only sees totals and comments, not names."
+        )
+    else:
+        title = "Thanks for the feedback!"
+        text = f"You rated **{session['company_name']}** {'⭐' * entry['rating']} ({entry['rating']}/5)."
+        if entry.get("comment"):
+            quoted = "\n".join(f"> {line}" for line in entry["comment"].splitlines())
+            text += f"\n\n**Your comment**\n{quoted}"
+        text += "\n-# Tap another number to change your rating."
+    children: list[discord.ui.Item] = [
+        discord.ui.TextDisplay(f"# {title}"),
+        discord.ui.Separator(spacing=discord.SeparatorSpacing.large),
+        discord.ui.TextDisplay(text),
+        discord.ui.ActionRow(*(
+            FeedbackRatingButton(session["id"], stars, selected=bool(entry and entry["rating"] == stars))
+            for stars in range(1, 6)
+        )),
+    ]
+    if entry is not None:
+        children.append(discord.ui.ActionRow(FeedbackCommentButton(session["id"], bool(entry.get("comment")))))
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.Container(*children))
+    return view
+
+
+def build_feedback_report(session: dict, entries: list[dict], player_count: int) -> str:
+    average, counts = summarize_feedback(entries)
+    lines = [f"# Feedback\n**{session['company_name']}** · Session #{session['id']}"]
+    if average is None:
+        lines.append("No ratings yet." if session["status"] == "ended" else "Feedback opens when the session ends.")
+        return "\n".join(lines)
+    lines.append(f"**{average:.1f} / 5** from {len(entries)} of {player_count} player(s)")
+    biggest = max(counts.values())
+    for stars in range(5, 0, -1):
+        bar = "█" * round(10 * counts[stars] / biggest) if counts[stars] else ""
+        lines.append(f"`{stars}⭐` {bar} {counts[stars]}")
+    comments = [entry for entry in entries if entry.get("comment")]
+    if comments:
+        lines.append("\n**Comments**")
+        used = 0
+        for index, entry in enumerate(comments):
+            quoted = "\n".join(f"> {line}" for line in entry["comment"].splitlines())
+            block = f"{quoted}\n-# {'⭐' * entry['rating']}"
+            if used + len(block) > 3000:
+                lines.append(f"-# ...and {len(comments) - index} more")
+                break
+            lines.append(block)
+            used += len(block)
+    return "\n".join(lines)
 
 
 class Session(commands.GroupCog, name="session"):
@@ -1120,7 +1552,7 @@ class Session(commands.GroupCog, name="session"):
         if session is None or session["status"] not in {"pending", "fired"}:
             return
         player_ids = await database.get_players(session["id"])
-        allowed_ids = {int(session["host_id"]), *player_ids}
+        allowed_ids = {int(session["host_id"]), *player_ids, *await database.get_cohosts(session["id"])}
         if message.author.id in allowed_ids:
             return
         try:
@@ -1144,7 +1576,11 @@ class Session(commands.GroupCog, name="session"):
             )
             await database.set_session_thread(session["id"], thread.id)
 
-            attendee_ids = {int(session["host_id"]), *await database.get_players(session["id"])}
+            attendee_ids = {
+                int(session["host_id"]),
+                *await database.get_players(session["id"]),
+                *await database.get_cohosts(session["id"]),
+            }
             for user_id in attendee_ids:
                 user = self.bot.get_user(user_id)
                 if user is None:
@@ -1166,17 +1602,19 @@ class Session(commands.GroupCog, name="session"):
 
         await database.set_session_status(session_id, "cancelled")
         player_ids = await database.get_players(session_id)
-        for user_id in player_ids:
+        waitlist_ids = [entry["user_id"] for entry in await database.get_waitlist(session_id)]
+        for user_id in [*player_ids, *waitlist_ids]:
             try:
                 user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
                 await user.send(view=build_session_dm_view(
                     "Session Cancelled",
                     [f"The **{session['company_name']}** session has been cancelled by the host."],
                 ))
-            except discord.Forbidden:
+            except discord.HTTPException:
                 pass
 
         await self._update_message(session, "cancelled", view=None)
+        await self._event_action(session, "cancel")
 
     @app_commands.command(name="settings", description="Open the host settings for a session (host only)")
     @app_commands.describe(session_id="The ID of the session (shown at the bottom of the session post)")
@@ -1187,8 +1625,14 @@ class Session(commands.GroupCog, name="session"):
             return
         if await get_host_settings_session(interaction, session_id) is None:
             return
-        teams = await database.get_session_teams(session_id)
-        view = HostSettingsControlView(session_id, interaction.client, session, teams)
+        view = HostSettingsControlView(
+            session_id,
+            interaction.client,
+            session,
+            await database.get_session_teams(session_id),
+            await database.get_cohosts(session_id),
+            len(await database.get_waitlist(session_id)),
+        )
         await interaction.response.send_message(view=view, ephemeral=True)
 
     @app_commands.command(name="cancel", description="Cancel a pending session")
@@ -1201,12 +1645,9 @@ class Session(commands.GroupCog, name="session"):
         if session["status"] != "pending":
             await interaction.response.send_message("That session isn't pending.", ephemeral=True)
             return
-        if not can_manage_session(
-            is_administrator=interaction.user.guild_permissions.administrator,
-            is_original_host=interaction.user.id == int(session["host_id"]),
-        ):
+        if not await user_can_manage(interaction.user, session):
             await interaction.response.send_message(
-                "Only the host or an administrator can cancel this session.", ephemeral=True
+                "Only the host, a co-host or an administrator can cancel this session.", ephemeral=True
             )
             return
 
@@ -1224,12 +1665,9 @@ class Session(commands.GroupCog, name="session"):
         if session["status"] != "pending":
             await interaction.response.send_message("Can only change limit for pending sessions.", ephemeral=True)
             return
-        if not can_manage_session(
-            is_administrator=interaction.user.guild_permissions.administrator,
-            is_original_host=interaction.user.id == int(session["host_id"]),
-        ):
+        if not await user_can_manage(interaction.user, session):
             await interaction.response.send_message(
-                "Only the host or an administrator can edit this session.", ephemeral=True
+                "Only the host, a co-host or an administrator can edit this session.", ephemeral=True
             )
             return
 
@@ -1246,11 +1684,11 @@ class Session(commands.GroupCog, name="session"):
             return
 
         await database.update_session_max_players(session_id, val)
-        updated_session = await database.get_session(session_id)
-        await self._update_message(updated_session, updated_session["status"], view=SessionView(session_id))
         await interaction.response.send_message(
             f"✅ Player limit updated to **{val}** for session #{session_id}.", ephemeral=True
         )
+        await self._fill_from_waitlist(session)
+        await self._refresh_post(session_id)
 
     @app_commands.command(name="setserver", description="Change the server location for a session at any time (host/admin only)")
     @app_commands.describe(
@@ -1269,12 +1707,9 @@ class Session(commands.GroupCog, name="session"):
         if session is None or session["guild_id"] != str(interaction.guild_id):
             await interaction.response.send_message("Session not found.", ephemeral=True)
             return
-        if not can_manage_session(
-            is_administrator=interaction.user.guild_permissions.administrator,
-            is_original_host=interaction.user.id == int(session["host_id"]),
-        ):
+        if not await user_can_manage(interaction.user, session):
             await interaction.response.send_message(
-                "Only the host or an administrator can edit this session.", ephemeral=True
+                "Only the host, a co-host or an administrator can edit this session.", ephemeral=True
             )
             return
 
@@ -1296,13 +1731,10 @@ class Session(commands.GroupCog, name="session"):
         if new_code is not None:
             await database.update_session_server_code(session_id, new_code or None)
             changes.append(f"ID **#{new_code}**" if new_code else "ID cleared")
-        updated_session = await database.get_session(session_id)
-        status = updated_session["status"]
-        view = SessionView(session_id) if status == "pending" else None
-        await self._update_message(updated_session, status, view)
         await interaction.response.send_message(
             f"✅ Server {' and '.join(changes)} set for session #{session_id}.", ephemeral=True
         )
+        await self._refresh_post(session_id, sync_event=True)
 
     @app_commands.command(name="players", description="View who has joined a session (host/admin only)")
     @app_commands.describe(session_id="The ID of the session to view")
@@ -1311,20 +1743,29 @@ class Session(commands.GroupCog, name="session"):
         if session is None or session["guild_id"] != str(interaction.guild_id):
             await interaction.response.send_message("Session not found.", ephemeral=True)
             return
-        if not can_manage_session(
-            is_administrator=interaction.user.guild_permissions.administrator,
-            is_original_host=interaction.user.id == int(session["host_id"]),
-        ):
+        if not await user_can_manage(interaction.user, session):
             await interaction.response.send_message(
-                "Only the host or an administrator can view this session's players.", ephemeral=True
+                "Only the host, a co-host or an administrator can view this session's players.", ephemeral=True
             )
             return
 
-        player_ids, teams, player_teams = await load_roster(session_id)
+        player_ids, teams, player_teams, _ = await load_roster(session_id)
         if not player_ids and not teams:
             body = "No one has joined yet."
         else:
             body = build_player_list(player_ids, teams, player_teams)
+        if player_ids:
+            checkins = await database.get_checkin_status(session_id)
+            confirmed = [user_id for user_id, coming in checkins.items() if coming]
+            body += (
+                f"\n\n**Checked in as coming ({len(confirmed)}/{len(player_ids)})**\n"
+                + (format_mentions(confirmed, 350) if confirmed else "-# No one yet")
+            )
+        waitlist = await database.get_waitlist(session_id)
+        if waitlist:
+            body += f"\n\n**Waitlist ({len(waitlist)})**\n" + format_mentions(
+                [entry["user_id"] for entry in waitlist], 350
+            )
         content = add_brand_footer(
             f"**Players — {session['company_name']} (Session #{session_id})**\n\n{body}",
             f"{len(player_ids)}/{session['max_players']} joined",
@@ -1338,12 +1779,9 @@ class Session(commands.GroupCog, name="session"):
         if session is None or session["guild_id"] != str(interaction.guild_id):
             await interaction.response.send_message("Session not found.", ephemeral=True)
             return
-        if not can_manage_session(
-            is_administrator=interaction.user.guild_permissions.administrator,
-            is_original_host=interaction.user.id == int(session["host_id"]),
-        ):
+        if not await user_can_manage(interaction.user, session):
             await interaction.response.send_message(
-                "Only the host or an administrator can view this session's hidden admins.", ephemeral=True
+                "Only the host, a co-host or an administrator can view this session's hidden admins.", ephemeral=True
             )
             return
         hidden_ids = await database.get_hidden_players(session_id)
@@ -1354,6 +1792,25 @@ class Session(commands.GroupCog, name="session"):
             ),
             ephemeral=True,
             allowed_mentions=NO_MENTIONS,
+        )
+
+    @app_commands.command(name="feedback", description="See player ratings and comments for a session (host/admin only)")
+    @app_commands.describe(session_id="The ID of the session")
+    async def feedback(self, interaction: discord.Interaction, session_id: int) -> None:
+        session = await database.get_session(session_id)
+        if session is None or session["guild_id"] != str(interaction.guild_id):
+            await interaction.response.send_message("Session not found.", ephemeral=True)
+            return
+        if not await user_can_manage(interaction.user, session):
+            await interaction.response.send_message(
+                "Only the host, a co-host or an administrator can see this session's feedback.", ephemeral=True
+            )
+            return
+        report = build_feedback_report(
+            session, await database.get_feedback(session_id), await database.count_players(session_id)
+        )
+        await interaction.response.send_message(
+            view=build_notice_view(report), ephemeral=True, allowed_mentions=NO_MENTIONS
         )
 
     @app_commands.command(name="list", description="List upcoming sessions in this server")
@@ -1411,25 +1868,29 @@ class Session(commands.GroupCog, name="session"):
         if session is None or session["guild_id"] != str(interaction.guild_id):
             await interaction.response.send_message("Session not found.", ephemeral=True)
             return
-        if not can_manage_session(
-            is_administrator=interaction.user.guild_permissions.administrator,
-            is_original_host=interaction.user.id == int(session["host_id"]),
-        ):
+        if not await user_can_manage(interaction.user, session):
             await interaction.response.send_message(
-                "Only the host or an administrator can kick players from this session.", ephemeral=True
+                "Only the host, a co-host or an administrator can kick players from this session.", ephemeral=True
             )
             return
 
         await interaction.response.defer(ephemeral=True)
         removed = await database.remove_player(session_id, user.id)
         if not removed:
+            if await database.remove_from_waitlist(session_id, user.id):
+                await self._refresh_post(session_id)
+                await interaction.followup.send(
+                    f"Removed {user.mention} from the waitlist of session #{session_id}.", ephemeral=True
+                )
+                return
             await interaction.followup.send(
                 f"{user.mention} hadn't joined this session.", ephemeral=True
             )
             return
         await sync_session_thread_member(self.bot, session, user, add=False)
         if session["status"] == "pending":
-            await self._update_message(session, "pending", view=SessionView(session_id))
+            await self._fill_from_waitlist(session)
+            await self._refresh_post(session_id)
         await interaction.followup.send(
             f"Removed {user.mention} from session #{session_id}.", ephemeral=True
         )
@@ -1454,12 +1915,9 @@ class Session(commands.GroupCog, name="session"):
         if session["status"] != "pending":
             await interaction.response.send_message("Can only add players to pending sessions.", ephemeral=True)
             return
-        if not can_manage_session(
-            is_administrator=interaction.user.guild_permissions.administrator,
-            is_original_host=interaction.user.id == int(session["host_id"]),
-        ):
+        if not await user_can_manage(interaction.user, session):
             await interaction.response.send_message(
-                "Only the host or an administrator can force players into this session.", ephemeral=True
+                "Only the host, a co-host or an administrator can force players into this session.", ephemeral=True
             )
             return
 
@@ -1504,7 +1962,10 @@ class Session(commands.GroupCog, name="session"):
 
         if result == "joined":
             await sync_session_thread_member(self.bot, session, user, add=True)
-        await self._update_message(session, "pending", view=SessionView(session_id))
+        await database.remove_from_waitlist(session_id, user.id)
+        if result == "switched":
+            await self._fill_from_waitlist(session)
+        await self._refresh_post(session_id)
         await interaction.followup.send(done, ephemeral=True)
 
     @add.autocomplete("team")
@@ -1530,12 +1991,9 @@ class Session(commands.GroupCog, name="session"):
         if session["status"] != "pending":
             await interaction.response.send_message("That session isn't pending.", ephemeral=True)
             return
-        if not can_manage_session(
-            is_administrator=interaction.user.guild_permissions.administrator,
-            is_original_host=interaction.user.id == int(session["host_id"]),
-        ):
+        if not await user_can_manage(interaction.user, session):
             await interaction.response.send_message(
-                "Only the host or an administrator can start this session.", ephemeral=True
+                "Only the host, a co-host or an administrator can start this session.", ephemeral=True
             )
             return
 
@@ -1553,28 +2011,30 @@ class Session(commands.GroupCog, name="session"):
         if session["status"] != "fired":
             await interaction.response.send_message("That session isn't currently active.", ephemeral=True)
             return
-        if not can_manage_session(
-            is_administrator=interaction.user.guild_permissions.administrator,
-            is_original_host=interaction.user.id == int(session["host_id"]),
-        ):
+        if not await user_can_manage(interaction.user, session):
             await interaction.response.send_message(
-                "Only the host or an administrator can end this session.", ephemeral=True
+                "Only the host, a co-host or an administrator can end this session.", ephemeral=True
             )
             return
 
         await interaction.response.defer(ephemeral=True)
-        player_ids = await database.get_players(session_id)
-        for user_id in player_ids:
+        await database.set_session_status(session_id, "ended")
+        ended_session = {**session, "status": "ended"}
+        hidden_ids = set(await database.get_hidden_players(session_id))
+        for user_id in await database.get_players(session_id):
             try:
                 user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
-                await user.send(view=build_session_dm_view(
-                    "Session Complete",
-                    [f"Thanks for joining the **{session['company_name']}** session."],
-                ))
-            except discord.Forbidden:
+                if user_id in hidden_ids:
+                    await user.send(view=build_session_dm_view(
+                        "Session Complete",
+                        [f"Thanks for joining the **{session['company_name']}** session."],
+                    ))
+                else:
+                    await user.send(view=build_feedback_view(ended_session))
+            except discord.HTTPException:
                 pass
-        await database.set_session_status(session_id, "ended")
         await self._update_message(session, "ended", view=None)
+        await self._event_action(session, "end")
         await interaction.followup.send(f"Session #{session_id} ended.", ephemeral=True)
 
     @app_commands.command(name="active", description="List currently running sessions in this server")
@@ -1612,19 +2072,22 @@ class Session(commands.GroupCog, name="session"):
                 "`/session active` — list currently running sessions\n"
                 "`/session info <id>` — view a session's details\n"
                 "`/session show <id>` — repost a session's Join/Leave message\n"
+                "`/session timezone <zone>` — type session times in your own timezone\n"
                 "`/session help` — show this message",
         ]
         if is_host:
             sections.extend([
                 "**Host**\n"
                     "`/session host` — open the panel to host a new session\n"
-                    "`/session settings <id>` — open a session's host settings\n"
+                    "`/session settings <id>` — edit details, time, server, teams or limit\n"
+                    "`/session cohost add|remove|list <id>` — manage a session's co-hosts\n"
                     "`/session cancel <id>` — cancel a pending session\n"
                     "`/session setlimit <id> <limit>` — change player limit\n"
                     "`/session setserver <id> [server_name] [server_id]` — change server name or ID\n"
                     "`/session start <id>` — force a pending session to start now\n"
-                    "`/session end <id>` — end an active session\n"
-                    "`/session players <id>` — view who joined a session\n"
+                    "`/session end <id>` — end an active session (players get asked for feedback)\n"
+                    "`/session feedback <id>` — see player ratings and comments\n"
+                    "`/session players <id>` — view who joined, who checked in, and the waitlist\n"
                     "`/session hidden <id>` — view hidden admins in a session\n"
                     "`/session kick <id> <user>` — remove a player from a session\n"
                     "`/session add <id> <user> [team]` — add a player to a session",
@@ -1657,6 +2120,224 @@ class Session(commands.GroupCog, name="session"):
             await interaction.response.send_message(
                 "You don't have permission to host sessions.", ephemeral=True
             )
+
+    async def _fetch_user(self, user_id: int) -> discord.User | None:
+        user = self.bot.get_user(user_id)
+        if user is not None:
+            return user
+        try:
+            return await self.bot.fetch_user(user_id)
+        except discord.HTTPException:
+            return None
+
+    async def _refresh_post(self, session_id: int, sync_event: bool = False) -> None:
+        """Redraws the session post from the database, and optionally updates its Discord event."""
+        session = await database.get_session(session_id)
+        if session is None:
+            return
+        status = session["status"]
+        await self._update_message(session, status, SessionView(session_id) if status == "pending" else None)
+        if sync_event:
+            await self._sync_event(session)
+
+    async def _fill_from_waitlist(self, session: dict) -> list[int]:
+        """Moves waitlisted users into any open spots and DMs them. Returns who moved up."""
+        if session["status"] != "pending":
+            return []
+        promoted = await database.promote_from_waitlist(session["id"])
+        if not promoted:
+            return []
+        team_names = {team["position"]: team["name"] for team in await database.get_session_teams(session["id"])}
+        start = int(datetime.fromisoformat(session["start_time_utc"]).timestamp())
+        for entry in promoted:
+            user = await self._fetch_user(entry["user_id"])
+            if user is None:
+                continue
+            await sync_session_thread_member(self.bot, session, user, add=True)
+            team = team_names.get(entry["team_position"])
+            text = (
+                f"A spot opened up, so you're now in the **{session['company_name']}** session"
+                + (f" as **{team}**" if team else "")
+                + f". It starts <t:{start}:F> (<t:{start}:R>).\n\n"
+                "If you can't make it anymore, press Leave on the session post so the next person gets the spot."
+            )
+            try:
+                await user.send(view=build_session_dm_view("You're In!", [text]))
+            except discord.HTTPException:
+                logger.warning("Could not DM promoted user %s for session %s", user.id, session["id"])
+        return [entry["user_id"] for entry in promoted]
+
+    async def _send_checkins(self, session: dict, which: str) -> None:
+        """DMs a check-in to every player who hasn't confirmed yet."""
+        checkins = await database.get_checkin_status(session["id"])
+        for user_id, confirmed in checkins.items():
+            if confirmed:
+                continue
+            user = await self._fetch_user(user_id)
+            if user is None:
+                continue
+            try:
+                await user.send(view=build_checkin_view(session, which))
+            except discord.HTTPException:
+                logger.warning("Could not send check-in to %s for session %s", user_id, session["id"])
+        await database.mark_checkin_sent(session["id"], which)
+        session["checkin_day_sent"] = 1
+        if which == "hours":
+            session["checkin_hours_sent"] = 1
+
+    async def _create_event(self, session: dict, jump_url: str | None = None) -> bool:
+        """Creates the Discord scheduled event for a new session. Returns False if Discord refused."""
+        guild = self.bot.get_guild(int(session["guild_id"]))
+        if guild is None:
+            return False
+        try:
+            event = await guild.create_scheduled_event(
+                **build_event_fields(session),
+                entity_type=discord.EntityType.external,
+                privacy_level=discord.PrivacyLevel.guild_only,
+            )
+        except discord.HTTPException:
+            logger.warning("Could not create a Discord event for session %s", session["id"], exc_info=True)
+            return False
+        await database.set_session_event(session["id"], event.id)
+        return True
+
+    async def _get_event(self, session: dict) -> discord.ScheduledEvent | None:
+        if not session.get("event_id"):
+            return None
+        guild = self.bot.get_guild(int(session["guild_id"]))
+        if guild is None:
+            return None
+        event = guild.get_scheduled_event(int(session["event_id"]))
+        if event is None:
+            try:
+                event = await guild.fetch_scheduled_event(int(session["event_id"]))
+            except discord.HTTPException:
+                return None
+        return event
+
+    async def _sync_event(self, session: dict) -> None:
+        event = await self._get_event(session)
+        if event is None or event.status is not discord.EventStatus.scheduled:
+            return
+        try:
+            await event.edit(**build_event_fields(session))
+        except discord.HTTPException:
+            logger.warning("Could not update the Discord event for session %s", session["id"], exc_info=True)
+
+    async def _event_action(self, session: dict, action: str) -> None:
+        """action: 'start', 'end' or 'cancel'. Skips quietly when the event is gone or already past that point."""
+        event = await self._get_event(session)
+        if event is None:
+            return
+        try:
+            if action == "start" and event.status is discord.EventStatus.scheduled:
+                await event.start()
+            elif action == "end" and event.status is discord.EventStatus.active:
+                await event.end()
+            elif action == "cancel" and event.status is discord.EventStatus.scheduled:
+                await event.cancel()
+        except discord.HTTPException:
+            logger.warning("Could not %s the Discord event for session %s", action, session["id"], exc_info=True)
+
+    @app_commands.command(name="timezone", description="Set your timezone so you can type session times in your own time")
+    @app_commands.describe(zone="Your timezone, for example Europe/Amsterdam or America/New_York")
+    async def set_timezone(self, interaction: discord.Interaction, zone: str) -> None:
+        try:
+            resolved = resolve_timezone(zone)
+        except ValueError as error:
+            await interaction.response.send_message(f"⚠️ {error}", ephemeral=True)
+            return
+        await database.set_user_timezone(interaction.user.id, resolved.key)
+        now_local = datetime.now(timezone.utc).astimezone(resolved)
+        await interaction.response.send_message(
+            f"🕒 Your timezone is now **{resolved.key}** (it's {now_local:%H:%M} there). "
+            "Times you type when hosting or changing a session now use it.",
+            ephemeral=True,
+        )
+
+    @set_timezone.autocomplete("zone")
+    async def timezone_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return [app_commands.Choice(name=name, value=name) for name in search_timezones(current)]
+
+    cohost = app_commands.Group(name="cohost", description="Manage who can run a session with you")
+
+    async def _cohost_session(self, interaction: discord.Interaction, session_id: int) -> dict | None:
+        """Finds the session and checks that the user is its main host or an administrator."""
+        session = await database.get_session(session_id)
+        if session is None or session["guild_id"] != str(interaction.guild_id):
+            await interaction.response.send_message("Session not found.", ephemeral=True)
+            return None
+        if not can_manage_session(
+            is_administrator=interaction.user.guild_permissions.administrator,
+            is_original_host=interaction.user.id == int(session["host_id"]),
+        ):
+            await interaction.response.send_message(
+                "Only the session's host or an administrator can change its co-hosts.", ephemeral=True
+            )
+            return None
+        return session
+
+    @cohost.command(name="add", description="Let someone manage a session with you")
+    @app_commands.describe(session_id="The ID of the session", user="The member to make a co-host")
+    async def cohost_add(self, interaction: discord.Interaction, session_id: int, user: discord.Member) -> None:
+        session = await self._cohost_session(interaction, session_id)
+        if session is None:
+            return
+        if user.bot:
+            await interaction.response.send_message("Bots can't be co-hosts.", ephemeral=True)
+            return
+        if user.id == int(session["host_id"]):
+            await interaction.response.send_message(f"{user.mention} is already the host.", ephemeral=True)
+            return
+        if not await database.add_cohost(session_id, user.id):
+            await interaction.response.send_message(f"{user.mention} is already a co-host.", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            f"✅ {user.mention} is now a co-host of session #{session_id}. "
+            f"They can use `/session settings {session_id}` and the other host commands.",
+            ephemeral=True,
+        )
+        await sync_session_thread_member(self.bot, session, user, add=True)
+        try:
+            await user.send(view=build_session_dm_view("You're a Co-host", [
+                f"{interaction.user.mention} made you a co-host of **{session['company_name']}** "
+                f"(Session #{session_id}).\n\nUse `/session settings {session_id}` in the server to manage it."
+            ]))
+        except discord.HTTPException:
+            pass
+
+    @cohost.command(name="remove", description="Remove a co-host from a session")
+    @app_commands.describe(session_id="The ID of the session", user="The co-host to remove")
+    async def cohost_remove(self, interaction: discord.Interaction, session_id: int, user: discord.Member) -> None:
+        session = await self._cohost_session(interaction, session_id)
+        if session is None:
+            return
+        if not await database.remove_cohost(session_id, user.id):
+            await interaction.response.send_message(f"{user.mention} isn't a co-host.", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            f"Removed {user.mention} as a co-host of session #{session_id}.", ephemeral=True
+        )
+        if user.id not in await database.get_players(session_id):
+            await sync_session_thread_member(self.bot, session, user, add=False)
+
+    @cohost.command(name="list", description="See a session's co-hosts")
+    @app_commands.describe(session_id="The ID of the session")
+    async def cohost_list(self, interaction: discord.Interaction, session_id: int) -> None:
+        session = await database.get_session(session_id)
+        if session is None or session["guild_id"] != str(interaction.guild_id):
+            await interaction.response.send_message("Session not found.", ephemeral=True)
+            return
+        cohost_ids = await database.get_cohosts(session_id)
+        await interaction.response.send_message(
+            f"**Co-hosts of session #{session_id}**\nHost: <@{session['host_id']}>\n"
+            f"Co-hosts: {format_mentions(cohost_ids) if cohost_ids else 'None'}",
+            ephemeral=True,
+            allowed_mentions=NO_MENTIONS,
+        )
 
     async def _update_message(self, session: dict, status: str, view: discord.ui.View | None) -> None:
         if not session["message_id"]:
@@ -1717,6 +2398,7 @@ class Session(commands.GroupCog, name="session"):
             await self._send_start_dm(session)
         await database.set_session_status(session["id"], "fired")
         await self._update_message(session, "fired", view=None)
+        await self._event_action(session, "start")
 
     @tasks.loop(seconds=20)
     async def check_due_sessions(self) -> None:
@@ -1725,6 +2407,14 @@ class Session(commands.GroupCog, name="session"):
             try:
                 start_dt = datetime.fromisoformat(session["start_time_utc"])
                 seconds_until_start = (start_dt - now).total_seconds()
+
+                which = checkin_due(
+                    seconds_until_start,
+                    day_sent=bool(session.get("checkin_day_sent")),
+                    hours_sent=bool(session.get("checkin_hours_sent")),
+                )
+                if which:
+                    await self._send_checkins(session, which)
 
                 if not session.get("reminder_sent") and seconds_until_start <= timedelta(minutes=30).total_seconds():
                     await self._send_reminder_dm(session)
@@ -1743,4 +2433,5 @@ class Session(commands.GroupCog, name="session"):
 
 
 async def setup(bot: commands.Bot) -> None:
+    bot.add_dynamic_items(CheckInButton, FeedbackRatingButton, FeedbackCommentButton)
     await bot.add_cog(Session(bot))
