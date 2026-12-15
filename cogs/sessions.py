@@ -16,6 +16,8 @@ from session_logic import (
     has_host_permission,
     is_image_attachment,
     is_session_host,
+    normalize_server_code,
+    build_join_url,
 )
 
 GREEN = discord.Color.green()
@@ -171,19 +173,44 @@ async def get_host_settings_session(
     return session
 
 
-def build_session_dm_view(title: str, sections: list[str]) -> discord.ui.LayoutView:
+def build_join_button(session: dict) -> discord.ui.Button | None:
+    """Link button that opens the game straight into the session's server, if it has a server ID."""
+    if not session.get("server_code"):
+        return None
+    return discord.ui.Button(
+        label="Join Server", emoji="🎮", style=discord.ButtonStyle.link,
+        url=build_join_url(session["server_code"]),
+    )
+
+
+def build_session_dm_view(
+    title: str, sections: list[str], join_button: discord.ui.Button | None = None
+) -> discord.ui.LayoutView:
     children: list[discord.ui.Item] = [discord.ui.TextDisplay(f"# {title}")]
     for section in sections:
         children.extend([
             discord.ui.Separator(spacing=discord.SeparatorSpacing.large),
             discord.ui.TextDisplay(section),
         ])
+    if join_button is not None:
+        children.append(discord.ui.ActionRow(join_button))
     view = discord.ui.LayoutView(timeout=180)
     view.add_item(discord.ui.Container(*children))
     return view
 
 
-def build_start_dm_content(session: dict) -> tuple[str, list[str]]:
+def build_start_dm_content(
+    session: dict,
+) -> tuple[str, list[str], discord.ui.Button | None]:
+    join_button = build_join_button(session)
+    if join_button is not None:
+        return "Session Starting", [
+            "The session is about to begin.\n\n"
+            "**How to join**\n"
+            "Press **Join Server** below. Roblox opens the game and puts you in the "
+            f"queue for server **#{session['server_code']}**.\n\n"
+            "Have fun!"
+        ], join_button
     instructions = (
         "The session is about to begin.\n\n"
         "**How to join**\n"
@@ -197,7 +224,7 @@ def build_start_dm_content(session: dict) -> tuple[str, list[str]]:
     else:
         instructions += f"3. Search for server: **\"{session['company_name']}\"**\n"
     instructions += "\nHave fun!"
-    return "Session Starting", [instructions]
+    return "Session Starting", [instructions], None
 
 
 def build_reminder_dm_content(session: dict) -> tuple[str, list[str]]:
@@ -210,26 +237,41 @@ def build_reminder_dm_content(session: dict) -> tuple[str, list[str]]:
     ]
 
 
-class EditServerModal(discord.ui.Modal, title="Change Server Name"):
-    def __init__(self, session_id: int, bot: commands.Bot) -> None:
+class EditServerModal(discord.ui.Modal, title="Change Server"):
+    def __init__(self, session: dict, bot: commands.Bot) -> None:
         super().__init__()
-        self.session_id = session_id
+        self.session_id = session["id"]
         self.bot = bot
-
-    server_name = discord.ui.TextInput(
-        label="Server Name / Location",
-        placeholder="Enter server name (e.g. US East - Server 1)",
-        required=True,
-        max_length=100,
-    )
+        self.server_name = discord.ui.TextInput(
+            label="Server Name / Location",
+            placeholder="e.g. US East - Server 1",
+            required=False,
+            max_length=100,
+            default=session.get("server_name") or None,
+        )
+        self.server_code = discord.ui.TextInput(
+            label="Server ID (from the in-game server card)",
+            placeholder="e.g. 3E5CB662",
+            required=False,
+            max_length=51,
+            default=session.get("server_code") or None,
+        )
+        self.add_item(self.server_name)
+        self.add_item(self.server_code)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         session = await get_host_settings_session(interaction, self.session_id)
         if session is None:
             return
+        try:
+            new_code = normalize_server_code(self.server_code.value)
+        except ValueError as error:
+            await interaction.response.send_message(f"⚠️ {error}", ephemeral=True)
+            return
 
         new_server = self.server_name.value.strip()
-        await database.update_session_server_name(self.session_id, new_server)
+        await database.update_session_server_name(self.session_id, new_server or None)
+        await database.update_session_server_code(self.session_id, new_code or None)
         updated_session = await database.get_session(self.session_id)
 
         cog = self.bot.get_cog("session")
@@ -239,7 +281,8 @@ class EditServerModal(discord.ui.Modal, title="Change Server Name"):
             await cog._update_message(updated_session, status, view)
 
         await interaction.response.send_message(
-            f"✅ Server location updated to **\"{new_server}\"** for session #{self.session_id}.",
+            f"✅ Server updated for session #{self.session_id}: "
+            f"{new_server or 'no name'}, ID {('#' + new_code) if new_code else 'none (no join link)'}.",
             ephemeral=True,
         )
 
@@ -353,6 +396,7 @@ class HostSettingsControlView(discord.ui.LayoutView):
             f"**Session ID:** #{self.session_id}\n"
             f"**{session['company_name']}**\n"
             f"Server: {session.get('server_name') or 'Not specified'}\n"
+            f"Server ID: {('#' + session['server_code']) if session.get('server_code') else 'Not set (no join link)'}\n"
         )
         if self.teams:
             team_list = ", ".join(f"{team['name']} ({team['slots']})" for team in self.teams)
@@ -360,9 +404,10 @@ class HostSettingsControlView(discord.ui.LayoutView):
         return text + f"Current player limit: {session['max_players']}"
 
     async def _change_server(self, interaction: discord.Interaction) -> None:
-        if await get_host_settings_session(interaction, self.session_id) is None:
+        session = await get_host_settings_session(interaction, self.session_id)
+        if session is None:
             return
-        modal = EditServerModal(self.session_id, self.bot)
+        modal = EditServerModal(session, self.bot)
         await interaction.response.send_modal(modal)
 
     async def _change_limit(self, interaction: discord.Interaction) -> None:
@@ -563,6 +608,13 @@ class SessionView(discord.ui.LayoutView):
         self.description.content = description
         self.schedule.content = schedule
         self.players.content = players
+        join_button = build_join_button(session)
+        if join_button is not None and session["status"] in ("pending", "fired"):
+            if hasattr(self, "controls"):
+                self.controls.add_item(join_button)
+            else:
+                self.container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.large))
+                self.container.add_item(discord.ui.ActionRow(join_button))
 
     async def _join_button(self, interaction: discord.Interaction) -> None:
         session = await database.get_session(self.session_id)
@@ -660,6 +712,7 @@ class SessionDraft:
         self.description = ""
         self.host_name = default_host_name
         self.server_name = ""
+        self.server_code = ""
         self.date_text = ""
         self.time_text = ""
         self.start_dt: datetime | None = None
@@ -710,7 +763,15 @@ class SetupDetailsModal(discord.ui.Modal, title="Session Details"):
         self.add_item(labeled("Company name", self.company_name, "What players search for in-game"))
         self.add_item(labeled("Description", self.description))
         self.add_item(labeled("Hosted by", self.host_name, "Name shown under the title"))
+        self.server_code = discord.ui.TextInput(
+            required=False, max_length=51, default=draft.server_code or None,
+            placeholder="e.g. 3E5CB662",
+        )
         self.add_item(labeled("Server name (optional)", self.server_name))
+        self.add_item(labeled(
+            "Server ID (optional)", self.server_code,
+            "From the in-game server card. Adds a Join Server link.",
+        ))
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         draft = self.panel.draft
@@ -718,6 +779,11 @@ class SetupDetailsModal(discord.ui.Modal, title="Session Details"):
         draft.description = self.description.value.strip()
         draft.host_name = self.host_name.value.strip() or interaction.user.display_name
         draft.server_name = self.server_name.value.strip()
+        try:
+            draft.server_code = normalize_server_code(self.server_code.value)
+        except ValueError as error:
+            await self.panel.refresh(interaction, error=str(error))
+            return
         await self.panel.refresh(interaction)
 
 
@@ -833,6 +899,7 @@ class SessionSetupView(discord.ui.LayoutView):
         details = (
             f"**{draft.company_name}** · Hosted by {draft.host_name}"
             + (f" · Server: {draft.server_name}" if draft.server_name else "")
+            + (f" · ID #{draft.server_code}" if draft.server_code else "")
             if draft.company_name else "Not set"
         )
         start = (
@@ -926,6 +993,7 @@ class SessionSetupView(discord.ui.LayoutView):
             logo_url=draft.logo_url,
             server_name=draft.server_name or None,
             host_name=draft.host_name,
+            server_code=draft.server_code or None,
         )
         if draft.teams:
             await database.set_session_teams(session_id, draft.teams)
@@ -1110,8 +1178,18 @@ class Session(commands.GroupCog, name="session"):
         )
 
     @app_commands.command(name="setserver", description="Change the server location for a session at any time (host/admin only)")
-    @app_commands.describe(session_id="The ID of the session", server_name="New server name or location")
-    async def setserver(self, interaction: discord.Interaction, session_id: int, server_name: str) -> None:
+    @app_commands.describe(
+        session_id="The ID of the session",
+        server_name="New server name or location",
+        server_id="In-game server ID (e.g. 3E5CB662) for the Join Server link",
+    )
+    async def setserver(
+        self,
+        interaction: discord.Interaction,
+        session_id: int,
+        server_name: str | None = None,
+        server_id: str | None = None,
+    ) -> None:
         session = await database.get_session(session_id)
         if session is None or session["guild_id"] != str(interaction.guild_id):
             await interaction.response.send_message("Session not found.", ephemeral=True)
@@ -1125,14 +1203,30 @@ class Session(commands.GroupCog, name="session"):
             )
             return
 
-        new_server = server_name.strip()
-        await database.update_session_server_name(session_id, new_server)
+        if server_name is None and server_id is None:
+            await interaction.response.send_message(
+                "Give a server name, a server ID, or both.", ephemeral=True
+            )
+            return
+        try:
+            new_code = normalize_server_code(server_id) if server_id is not None else None
+        except ValueError as error:
+            await interaction.response.send_message(f"⚠️ {error}", ephemeral=True)
+            return
+
+        changes = []
+        if server_name is not None:
+            await database.update_session_server_name(session_id, server_name.strip() or None)
+            changes.append(f"name **\"{server_name.strip()}\"**")
+        if new_code is not None:
+            await database.update_session_server_code(session_id, new_code or None)
+            changes.append(f"ID **#{new_code}**" if new_code else "ID cleared")
         updated_session = await database.get_session(session_id)
         status = updated_session["status"]
         view = SessionView(session_id) if status == "pending" else None
         await self._update_message(updated_session, status, view)
         await interaction.response.send_message(
-            f"✅ Server location updated to **\"{new_server}\"** for session #{session_id}.", ephemeral=True
+            f"✅ Server {' and '.join(changes)} set for session #{session_id}.", ephemeral=True
         )
 
     @app_commands.command(name="players", description="View who has joined a session (host/admin only)")
@@ -1451,7 +1545,7 @@ class Session(commands.GroupCog, name="session"):
                     "`/session host` — open the panel to host a new session\n"
                     "`/session cancel <id>` — cancel a pending session\n"
                     "`/session setlimit <id> <limit>` — change player limit\n"
-                    "`/session setserver <id> <server>` — change server location\n"
+                    "`/session setserver <id> [server_name] [server_id]` — change server name or ID\n"
                     "`/session start <id>` — force a pending session to start now\n"
                     "`/session end <id>` — end an active session\n"
                     "`/session players <id>` — view who joined a session\n"

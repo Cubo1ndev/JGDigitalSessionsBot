@@ -1,3 +1,5 @@
+import re
+from urllib.parse import quote
 from datetime import datetime, timezone
 
 
@@ -103,3 +105,24 @@ def parse_teams(text: str) -> list[tuple[str, int]]:
     if len(teams) > MAX_TEAMS:
         raise ValueError(f"A session can have at most {MAX_TEAMS} teams.")
     return teams
+
+
+ROBLOX_PLACE_ID = 4898233867
+_SERVER_CODE_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,50}")
+
+
+def normalize_server_code(text: str) -> str:
+    """Cleans a pasted in-game server ID ("#3E5CB662" -> "3E5CB662"); "" means none.
+
+    Raises ValueError for anything the game's launch data parser can't carry.
+    """
+    code = text.strip().removeprefix("#").strip()
+    if code and not _SERVER_CODE_PATTERN.fullmatch(code):
+        raise ValueError("Server ID can only use letters, numbers, - and _ (up to 50 characters).")
+    return code
+
+
+def build_join_url(server_code: str) -> str:
+    """Roblox link that opens the game and queues the player for this server (launch data `s:<id>`)."""
+    launch_data = quote(f"s:{server_code}", safe="")
+    return f"https://www.roblox.com/games/start?placeId={ROBLOX_PLACE_ID}&launchData={launch_data}"

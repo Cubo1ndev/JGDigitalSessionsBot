@@ -97,3 +97,20 @@ def test_is_image_attachment_false_for_non_image_content_type():
 
 def test_is_image_attachment_false_for_none():
     assert session_logic.is_image_attachment(None) is False
+
+
+def test_normalize_server_code_strips_hash_and_spaces():
+    assert session_logic.normalize_server_code("  #3E5CB662 ") == "3E5CB662"
+    assert session_logic.normalize_server_code("") == ""
+
+
+@pytest.mark.parametrize("bad", ["3E5:CB662", "3E5|CB662", "3E5 CB662", "x" * 51])
+def test_normalize_server_code_rejects_what_launch_data_cannot_carry(bad):
+    with pytest.raises(ValueError):
+        session_logic.normalize_server_code(bad)
+
+
+def test_build_join_url_passes_server_as_launch_data():
+    assert session_logic.build_join_url("3E5CB662") == (
+        "https://www.roblox.com/games/start?placeId=4898233867&launchData=s%3A3E5CB662"
+    )
