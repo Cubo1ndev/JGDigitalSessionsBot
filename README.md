@@ -35,7 +35,7 @@ Everything is configured in code, not in the command:
 
 ## Hidden Session Admins
 
-Run `/session adminrole <role>` (administrators only). Members with that role who click **Join** are added as hidden admins. They don't count toward the player limit or appear on the roster, but they still get the session DMs and the private thread. Hosts and administrators can see them with `/session hidden <id>`.
+Run `/session adminrole <role>` (administrators only). Members with that role who click **Join** are added as hidden admins. They don't count toward the player limit or appear on the roster, but they still get the session DMs and the private thread. Hosts and administrators can see them with `/session hidden <id>`. Run `/session adminrole` with no role to turn hidden admins off; everyone then joins as a normal player.
 
 ## Ping Guard
 

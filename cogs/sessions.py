@@ -578,22 +578,18 @@ class SessionView(discord.ui.LayoutView):
                 label="Leave", emoji="📤", style=discord.ButtonStyle.grey,
                 custom_id=f"session_leave:{session_id}",
             )
-            self.settings_button = discord.ui.Button(
-                label="Host Settings", emoji="⚙️", style=discord.ButtonStyle.grey,
-                custom_id=f"session_settings:{session_id}",
-            )
             self.join_button.callback = self._join_button
             self.leave_button.callback = self._leave_button
-            self.settings_button.callback = self._settings_button
             self.controls.add_item(self.join_button)
             self.controls.add_item(self.leave_button)
-            self.controls.add_item(self.settings_button)
             children.extend([
                 discord.ui.Separator(spacing=discord.SeparatorSpacing.large),
                 self.controls,
             ])
         self.container = discord.ui.Container(*children)
         self.add_item(self.container)
+        self.session_id_footer = discord.ui.TextDisplay(f"-# Session ID: {session_id}")
+        self.container.add_item(self.session_id_footer)
     def set_session_content(
         self,
         session: dict,
@@ -613,8 +609,10 @@ class SessionView(discord.ui.LayoutView):
             if hasattr(self, "controls"):
                 self.controls.add_item(join_button)
             else:
+                self.container.remove_item(self.session_id_footer)
                 self.container.add_item(discord.ui.Separator(spacing=discord.SeparatorSpacing.large))
                 self.container.add_item(discord.ui.ActionRow(join_button))
+                self.container.add_item(self.session_id_footer)
 
     async def _join_button(self, interaction: discord.Interaction) -> None:
         session = await database.get_session(self.session_id)
@@ -676,18 +674,6 @@ class SessionView(discord.ui.LayoutView):
             view=self,
             attachments=[],
             allowed_mentions=NO_MENTIONS,
-        )
-
-    async def _settings_button(self, interaction: discord.Interaction) -> None:
-        session = await get_host_settings_session(interaction, self.session_id)
-        if session is None:
-            return
-
-        teams = await database.get_session_teams(self.session_id)
-        view = HostSettingsControlView(self.session_id, interaction.client, session, teams)
-        await interaction.response.send_message(
-            view=view,
-            ephemeral=True,
         )
 
     async def on_error(
@@ -1004,7 +990,7 @@ class SessionSetupView(discord.ui.LayoutView):
         await database.set_session_message(session_id, message.id)
         await interaction.edit_original_response(view=build_notice_view(
             f"✅ Session **#{session_id}** posted. "
-            f"Use Host Settings on the post, or `/session cancel {session_id}`, to manage it."
+            f"Use `/session settings {session_id}` to manage it."
         ))
 
     async def on_error(
@@ -1020,10 +1006,23 @@ class SessionSetupView(discord.ui.LayoutView):
 class Session(commands.GroupCog, name="session"):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        self._posts_refreshed = False
         self.check_due_sessions.start()
 
     async def cog_unload(self) -> None:
         self.check_due_sessions.cancel()
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        """Redraw open session posts once per start, so older posts pick up the current layout."""
+        if self._posts_refreshed:
+            return
+        self._posts_refreshed = True
+        for session in await database.get_pending_sessions():
+            try:
+                await self._update_message(session, "pending", SessionView(session["id"]))
+            except discord.HTTPException:
+                logger.warning("Could not refresh the post for session %s", session["id"])
 
     @app_commands.command(name="hostrole", description="Set the role allowed to host sessions")
     @app_commands.describe(role="The role that can use /session host")
@@ -1034,13 +1033,20 @@ class Session(commands.GroupCog, name="session"):
             f"{role.mention} can now host sessions.", ephemeral=True
         )
 
-    @app_commands.command(name="adminrole", description="Set the role that joins sessions hidden, outside the player limit")
-    @app_commands.describe(role="Members with this role join sessions as hidden admins")
+    @app_commands.command(name="adminrole", description="Set the role that joins sessions hidden, or leave empty to turn it off")
+    @app_commands.describe(role="Members with this role join sessions as hidden admins. Leave empty to turn hidden joining off")
     @app_commands.checks.has_permissions(administrator=True)
-    async def adminrole(self, interaction: discord.Interaction, role: discord.Role) -> None:
+    async def adminrole(self, interaction: discord.Interaction, role: discord.Role | None = None) -> None:
+        if role is None:
+            await database.clear_admin_role(interaction.guild_id)
+            await interaction.response.send_message(
+                "Hidden admins are off. Everyone now joins sessions as a normal player.", ephemeral=True
+            )
+            return
         await database.set_admin_role(interaction.guild_id, role.id)
         await interaction.response.send_message(
-            f"{role.mention} now joins sessions as hidden admins.", ephemeral=True
+            f"{role.mention} now joins sessions as hidden admins. Run `/session adminrole` with no role to turn this off.",
+            ephemeral=True,
         )
 
     @app_commands.command(name="host", description="Open the panel to host a new session")
@@ -1115,6 +1121,19 @@ class Session(commands.GroupCog, name="session"):
                 pass
 
         await self._update_message(session, "cancelled", view=None)
+
+    @app_commands.command(name="settings", description="Open the host settings for a session (host only)")
+    @app_commands.describe(session_id="The ID of the session (shown at the bottom of the session post)")
+    async def settings(self, interaction: discord.Interaction, session_id: int) -> None:
+        session = await database.get_session(session_id)
+        if session is None or session["guild_id"] != str(interaction.guild_id):
+            await interaction.response.send_message("Session not found.", ephemeral=True)
+            return
+        if await get_host_settings_session(interaction, session_id) is None:
+            return
+        teams = await database.get_session_teams(session_id)
+        view = HostSettingsControlView(session_id, interaction.client, session, teams)
+        await interaction.response.send_message(view=view, ephemeral=True)
 
     @app_commands.command(name="cancel", description="Cancel a pending session")
     @app_commands.describe(session_id="The ID of the session to cancel")
@@ -1543,6 +1562,7 @@ class Session(commands.GroupCog, name="session"):
             sections.extend([
                 "**Host**\n"
                     "`/session host` — open the panel to host a new session\n"
+                    "`/session settings <id>` — open a session's host settings\n"
                     "`/session cancel <id>` — cancel a pending session\n"
                     "`/session setlimit <id> <limit>` — change player limit\n"
                     "`/session setserver <id> [server_name] [server_id]` — change server name or ID\n"
@@ -1556,7 +1576,7 @@ class Session(commands.GroupCog, name="session"):
         if is_admin:
             sections.extend([
                 "**Admin**\n`/session hostrole <role>` — set the role allowed to host sessions\n"
-                "`/session adminrole <role>` — set the role that joins sessions hidden"
+                "`/session adminrole [role]` — set the role that joins sessions hidden (no role turns it off)"
             ])
         await interaction.response.send_message(
             content=add_brand_footer("\n\n".join(sections)), ephemeral=True

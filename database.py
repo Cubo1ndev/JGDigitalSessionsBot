@@ -149,6 +149,12 @@ async def set_admin_role(guild_id: int, role_id: int) -> None:
         await db.commit()
 
 
+async def clear_admin_role(guild_id: int) -> None:
+    async with aiosqlite.connect(_db_path) as db:
+        await db.execute("DELETE FROM admin_roles WHERE guild_id = ?", (str(guild_id),))
+        await db.commit()
+
+
 async def get_admin_role(guild_id: int) -> int | None:
     async with aiosqlite.connect(_db_path) as db:
         async with db.execute(

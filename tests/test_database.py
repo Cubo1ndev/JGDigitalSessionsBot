@@ -263,6 +263,10 @@ def test_hidden_players_skip_limit_and_roster(tmp_path):
         assert await database.get_admin_role(1) == 77
         assert await database.get_admin_role(2) is None
 
+        await database.clear_admin_role(1)
+        assert await database.get_admin_role(1) is None
+        await database.set_admin_role(guild_id=1, role_id=77)
+
         session_id = await database.create_session(
             guild_id=1, channel_id=2, host_id=3, company_name="Blue Bird",
             max_players=1, start_time_utc=datetime.now(timezone.utc) + timedelta(days=1),
