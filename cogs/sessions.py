@@ -287,6 +287,48 @@ class EditServerModal(discord.ui.Modal, title="Change Server"):
         )
 
 
+class EditTimeModal(discord.ui.Modal, title="Change Start Time (UTC)"):
+    def __init__(self, session: dict, bot: commands.Bot) -> None:
+        super().__init__()
+        self.session_id = session["id"]
+        self.bot = bot
+        current = datetime.fromisoformat(session["start_time_utc"])
+        now = datetime.now(timezone.utc)
+        self.date = discord.ui.TextInput(max_length=10, default=f"{current:%Y-%m-%d}", placeholder="YYYY-MM-DD")
+        self.time = discord.ui.TextInput(max_length=5, default=f"{current:%H:%M}", placeholder="18:30")
+        self.add_item(labeled("Date", self.date, "Format: YYYY-MM-DD"))
+        self.add_item(labeled(
+            "Time (UTC, 24-hour)", self.time, f"Format: HH:MM. It's {now:%H:%M} UTC right now."
+        ))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        session = await get_host_settings_session(interaction, self.session_id)
+        if session is None:
+            return
+        if session["status"] != "pending":
+            await interaction.response.send_message(
+                "This session has already started, so its time can't be changed.", ephemeral=True
+            )
+            return
+        try:
+            new_start = parse_session_datetime(self.date.value, self.time.value)
+        except ValueError as error:
+            await interaction.response.send_message(f"⚠️ {error}", ephemeral=True)
+            return
+
+        await database.update_session_start_time(self.session_id, new_start)
+        updated_session = await database.get_session(self.session_id)
+        cog = self.bot.get_cog("session")
+        if cog:
+            await cog._update_message(updated_session, "pending", SessionView(self.session_id))
+
+        timestamp = int(new_start.timestamp())
+        await interaction.response.send_message(
+            f"✅ Session #{self.session_id} now starts <t:{timestamp}:F> (<t:{timestamp}:R>).",
+            ephemeral=True,
+        )
+
+
 class EditLimitModal(discord.ui.Modal, title="Change Player Limit"):
     def __init__(self, session_id: int, bot: commands.Bot) -> None:
         super().__init__()
@@ -361,6 +403,10 @@ class HostSettingsControlView(discord.ui.LayoutView):
             label="Change Server", emoji="🌐", style=discord.ButtonStyle.grey,
             custom_id=f"session_server:{session_id}",
         )
+        self.time_button = discord.ui.Button(
+            label="Change Time", emoji="🕒", style=discord.ButtonStyle.grey,
+            custom_id=f"session_time:{session_id}",
+        )
         self.custom_limit_button = discord.ui.Button(
             label="Custom Limit", emoji="✏️", style=discord.ButtonStyle.grey,
             custom_id=f"session_custom_limit:{session_id}",
@@ -370,9 +416,12 @@ class HostSettingsControlView(discord.ui.LayoutView):
             custom_id=f"session_cancel:{session_id}",
         )
         self.server_button.callback = self._change_server
+        self.time_button.callback = self._change_time
         self.custom_limit_button.callback = self._change_limit
         self.cancel_button.callback = self._cancel_session
         self.controls.add_item(self.server_button)
+        if session["status"] == "pending":
+            self.controls.add_item(self.time_button)
         if not self.teams:
             self.controls.add_item(self.custom_limit_button)
         self.controls.add_item(self.cancel_button)
@@ -395,6 +444,7 @@ class HostSettingsControlView(discord.ui.LayoutView):
             f"# Host Settings\n"
             f"**Session ID:** #{self.session_id}\n"
             f"**{session['company_name']}**\n"
+            f"Starts: <t:{int(datetime.fromisoformat(session['start_time_utc']).timestamp())}:F>\n"
             f"Server: {session.get('server_name') or 'Not specified'}\n"
             f"Server ID: {('#' + session['server_code']) if session.get('server_code') else 'Not set (no join link)'}\n"
         )
@@ -409,6 +459,12 @@ class HostSettingsControlView(discord.ui.LayoutView):
             return
         modal = EditServerModal(session, self.bot)
         await interaction.response.send_modal(modal)
+
+    async def _change_time(self, interaction: discord.Interaction) -> None:
+        session = await get_host_settings_session(interaction, self.session_id)
+        if session is None:
+            return
+        await interaction.response.send_modal(EditTimeModal(session, self.bot))
 
     async def _change_limit(self, interaction: discord.Interaction) -> None:
         if await get_host_settings_session(interaction, self.session_id) is None:

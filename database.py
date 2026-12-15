@@ -406,6 +406,16 @@ async def update_session_max_players(session_id: int, max_players: int) -> None:
         await db.commit()
 
 
+async def update_session_start_time(session_id: int, start_time_utc: datetime) -> None:
+    """Moves a session and re-arms its reminder and start DMs for the new time."""
+    async with aiosqlite.connect(_db_path) as db:
+        await db.execute(
+            "UPDATE sessions SET start_time_utc = ?, reminder_sent = 0, start_dm_sent = 0 WHERE id = ?",
+            (start_time_utc.isoformat(), session_id),
+        )
+        await db.commit()
+
+
 async def update_session_server_name(session_id: int, server_name: str | None) -> None:
     async with aiosqlite.connect(_db_path) as db:
         await db.execute(

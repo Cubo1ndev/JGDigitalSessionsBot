@@ -284,3 +284,25 @@ def test_hidden_players_skip_limit_and_roster(tmp_path):
         assert await database.get_hidden_players(session_id) == []
 
     asyncio.run(run())
+
+
+def test_update_session_start_time_rearms_notifications(tmp_path):
+    async def run():
+        database.set_path(str(tmp_path / "test.db"))
+        await database.init_db()
+        session_id = await database.create_session(
+            guild_id=1, channel_id=2, host_id=3, company_name="Blue Bird",
+            max_players=5, start_time_utc=datetime.now(timezone.utc) + timedelta(days=1),
+        )
+        await database.mark_session_reminder_sent(session_id)
+        await database.mark_session_start_dm_sent(session_id)
+
+        new_start = datetime(2030, 1, 2, 18, 30, tzinfo=timezone.utc)
+        await database.update_session_start_time(session_id, new_start)
+
+        session = await database.get_session(session_id)
+        assert datetime.fromisoformat(session["start_time_utc"]) == new_start
+        assert session["reminder_sent"] == 0
+        assert session["start_dm_sent"] == 0
+
+    asyncio.run(run())
